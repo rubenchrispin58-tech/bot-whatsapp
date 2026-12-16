@@ -2,6 +2,7 @@ const {
   default: makeWASocket,
   useMultiFileAuthState,
   DisconnectReason,
+  fetchLatestBaileysVersion,
   downloadMediaMessage,
 } = require('@whiskeysockets/baileys');
 const express = require('express');
@@ -13,23 +14,25 @@ const path = require('path');
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-app.get('/', (req, res) => {
-  res.status(200).send('Bot WhatsApp actif');
-});
+app.use(express.json());
+app.use(express.static(path.join(__dirname, 'web app')));
 
-app.listen(PORT, () => {
-  console.log(`🌐 Serveur HTTP actif sur le port ${PORT}`);
+app.get('/health', (req, res) => {
+  res.status(200).send('OK');
 });
 
 const logger = P({ level: 'silent' });
 const AUTH_DIR = path.join(__dirname, 'auth_info');
 const MEDIA_DIR = path.join(__dirname, 'media_saved');
-const PHONE_NUMBER = (process.env.PHONE_NUMBER || '').replace(/[^0-9]/g, '');
+const ENV_PHONE = (process.env.PHONE_NUMBER || '').replace(/[^0-9]/g, '');
 
 fs.mkdirSync(AUTH_DIR, { recursive: true });
 fs.mkdirSync(MEDIA_DIR, { recursive: true });
 
 const msgCache = new Map();
+let activeSock = null;
+let isStarting = false;
+let presenceTimer = null;
 
 function getMsgKey(jid, id) {
   return `${jid}:${id}`;
@@ -90,50 +93,7 @@ async function saveMedia(msg, prefix = 'media') {
   return fullPath;
 }
 
-async function startBot() {
-  const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
-
-  const sock = makeWASocket({
-    auth: state,
-    logger,
-    printQRInTerminal: false,
-  });
-
-  sock.ev.on('creds.update', saveCreds);
-
-  if (PHONE_NUMBER && !sock.authState.creds.registered) {
-    setTimeout(async () => {
-      try {
-        const code = await sock.requestPairingCode(PHONE_NUMBER);
-        console.log(`🔑 Pairing code pour +${PHONE_NUMBER} : ${code}`);
-      } catch (err) {
-        console.error('Erreur pairing code:', err.message);
-      }
-    }, 3000);
-  }
-
-  sock.ev.on('connection.update', (update) => {
-    const { connection, lastDisconnect, qr } = update;
-
-    if (qr && !PHONE_NUMBER) {
-      console.log('📱 Scanne ce QR code dans WhatsApp :');
-      qrcode.generate(qr, { small: true });
-    }
-
-    if (connection === 'open') {
-      console.log('✅ Bot WhatsApp connecté !');
-    }
-
-    if (connection === 'close') {
-      const statusCode = lastDisconnect?.error?.output?.statusCode;
-      const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
-      console.log(`⚠️ Déconnexion (code: ${statusCode}). Reconnexion: ${shouldReconnect}`);
-      if (shouldReconnect) {
-        startBot();
-      }
-    }
-  });
-
+function attachListeners(sock, pairingPhone = '') {
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
     if (type !== 'notify') return;
 
@@ -154,7 +114,7 @@ async function startBot() {
         mediaType,
       });
 
-      // Vue unique reçue
+      // 1. Vue unique reçue
       const vvMsg =
         msg.message?.viewOnceMessage?.message ||
         msg.message?.viewOnceMessageV2?.message ||
@@ -176,7 +136,7 @@ async function startBot() {
         continue;
       }
 
-      // Commande .vv2
+      // 2. Commande .vv2
       if (text.trim() === '.vv2') {
         const ctxInfo = msg.message?.extendedTextMessage?.contextInfo;
         const quotedId = ctxInfo?.stanzaId;
@@ -228,7 +188,7 @@ async function startBot() {
     }
   });
 
-  // Anti-delete
+  // 3. Anti-delete
   sock.ev.on('messages.update', async (updates) => {
     for (const item of updates) {
       const isRevoked =
@@ -284,14 +244,94 @@ async function startBot() {
     }
   });
 
-  // Présence "available"
-  setInterval(async () => {
+  if (presenceTimer) clearInterval(presenceTimer);
+  presenceTimer = setInterval(async () => {
     try {
-      await sock.sendPresenceUpdate('available');
+      if (sock.user) {
+        await sock.sendPresenceUpdate('available');
+      }
     } catch {}
-  }, 25_000);
-
-  return sock;
+  }, 45_000);
 }
 
-startBot();
+async function createSocket({ pairingPhone = '', allowReconnect = true } = {}) {
+  if (isStarting) return activeSock;
+  isStarting = true;
+
+  try {
+    const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+    const { version } = await fetchLatestBaileysVersion();
+
+    const sock = makeWASocket({
+      version,
+      auth: state,
+      logger,
+      printQRInTerminal: false,
+      browser: ['Ubuntu', 'Chrome', '22.04.4'],
+    });
+
+    activeSock = sock;
+    sock.ev.on('creds.update', saveCreds);
+    attachListeners(sock, pairingPhone);
+
+    sock.ev.on('connection.update', (update) => {
+      const { connection, lastDisconnect, qr } = update;
+
+      if (qr && !pairingPhone) {
+        console.log('📱 Scanne ce QR code dans WhatsApp :');
+        qrcode.generate(qr, { small: true });
+      }
+
+      if (connection === 'open') {
+        console.log('✅ Bot WhatsApp connecté !');
+      }
+
+      if (connection === 'close') {
+        const statusCode = lastDisconnect?.error?.output?.statusCode;
+        const isLoggedOut = statusCode === DisconnectReason.loggedOut;
+        const isRejected = statusCode === 405 || statusCode === 401;
+
+        console.log(`⚠️ Déconnexion (code: ${statusCode}).`);
+
+        if (isLoggedOut || isRejected) {
+          console.log('🛑 Connexion rejetée ou session déconnectée : arrêt de la reconnexion automatique.');
+          return;
+        }
+
+        if (allowReconnect) {
+          setTimeout(() => {
+            createSocket({ pairingPhone: ENV_PHONE, allowReconnect: true });
+          }, 4000);
+        }
+      }
+    });
+
+    return sock;
+  } finally {
+    isStarting = false;
+  }
+}
+
+app.post('/api/pair', async (req, res) => {
+  const cleanPhone = String(req.body?.phone || '').replace(/[^0-9]/g, '');
+  if (cleanPhone.length < 7) {
+    return res.status(400).json({ error: 'Numéro de téléphone invalide.' });
+  }
+
+  try {
+    const sock = await createSocket({ pairingPhone: cleanPhone, allowReconnect: false });
+    await new Promise((r) => setTimeout(r, 2000));
+    const code = await sock.requestPairingCode(cleanPhone);
+    return res.json({ code });
+  } catch (err) {
+    console.error('Erreur /api/pair:', err.message);
+    return res.status(500).json({
+      error: `Échec de la génération du code (${err.message || 'Connection Closed'}).`,
+    });
+  }
+});
+
+app.listen(PORT, () => {
+  console.log(`🌐 Serveur web actif sur le port ${PORT}`);
+  createSocket({ pairingPhone: ENV_PHONE, allowReconnect: true });
+});
