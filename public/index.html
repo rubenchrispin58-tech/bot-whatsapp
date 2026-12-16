@@ -1,0 +1,405 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>B2K BOT — Connexion</title>
+  <style>
+    :root {
+      --bg: #070607;
+      --surface: #110b0d;
+      --surface-2: #190e12;
+      --red: #e11d48;
+      --red-bright: #ff2a55;
+      --red-dim: rgba(225, 29, 72, 0.16);
+      --border: #2c141b;
+      --text: #f8fafc;
+      --muted: #a1a1aa;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      padding: 18px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background:
+        radial-gradient(circle at 50% -10%, rgba(225, 29, 72, 0.26), transparent 55%),
+        var(--bg);
+      color: var(--text);
+    }
+
+    .panel {
+      width: 100%;
+      max-width: 430px;
+      background: linear-gradient(180deg, var(--surface-2) 0%, var(--surface) 100%);
+      border: 1px solid var(--border);
+      border-radius: 22px;
+      padding: 24px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.75), 0 0 0 1px rgba(225, 29, 72, 0.08);
+    }
+
+    .top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 18px;
+    }
+
+    .brand {
+      font-size: 22px;
+      font-weight: 900;
+      letter-spacing: 1.5px;
+      text-transform: uppercase;
+      color: var(--text);
+    }
+
+    .brand span {
+      color: var(--red-bright);
+    }
+
+    .pill {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.8px;
+      padding: 5px 10px;
+      border-radius: 999px;
+      background: var(--red-dim);
+      color: var(--red-bright);
+      border: 1px solid rgba(255, 42, 85, 0.35);
+    }
+
+    .tabs {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      background: #090708;
+      padding: 5px;
+      border-radius: 14px;
+      border: 1px solid var(--border);
+      margin-bottom: 20px;
+    }
+
+    .tab {
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      font-weight: 700;
+      font-size: 13px;
+      padding: 10px;
+      border-radius: 10px;
+      cursor: pointer;
+      transition: 0.2s ease;
+    }
+
+    .tab.active {
+      background: var(--red);
+      color: #ffffff;
+      box-shadow: 0 6px 18px rgba(225, 29, 72, 0.35);
+    }
+
+    .field-group {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+
+    select, input[type="tel"], input[type="text"] {
+      background: #090708;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px;
+      font-size: 14px;
+      outline: none;
+    }
+
+    select {
+      width: 132px;
+    }
+
+    input[type="tel"] {
+      flex: 1;
+      min-width: 0;
+    }
+
+    .custom-code-wrap {
+      display: none;
+      margin-bottom: 12px;
+    }
+
+    .custom-code-wrap input {
+      width: 100%;
+    }
+
+    select:focus, input:focus {
+      border-color: var(--red-bright);
+    }
+
+    .btn-primary {
+      width: 100%;
+      margin-top: 6px;
+      padding: 13px;
+      border: none;
+      border-radius: 12px;
+      background: linear-gradient(90deg, #be123c 0%, var(--red-bright) 100%);
+      color: #fff;
+      font-size: 14px;
+      font-weight: 800;
+      letter-spacing: 0.6px;
+      text-transform: uppercase;
+      cursor: pointer;
+      box-shadow: 0 10px 24px rgba(225, 29, 72, 0.32);
+    }
+
+    .btn-primary:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+
+    .box {
+      margin-top: 16px;
+      padding: 15px;
+      border-radius: 14px;
+      background: #090708;
+      border: 1px solid var(--border);
+      text-align: center;
+    }
+
+    .pair-code {
+      font-size: 28px;
+      font-weight: 900;
+      letter-spacing: 5px;
+      color: var(--red-bright);
+      margin-top: 6px;
+      user-select: all;
+    }
+
+    .qr-wrap {
+      display: none;
+      text-align: center;
+    }
+
+    .qr-wrap img {
+      width: 220px;
+      height: 220px;
+      border-radius: 14px;
+      border: 1px solid var(--border);
+      background: #090708;
+      padding: 8px;
+    }
+
+    .hint {
+      font-size: 12px;
+      color: var(--muted);
+      line-height: 1.45;
+      margin-top: 10px;
+    }
+
+    .err {
+      margin-top: 10px;
+      font-size: 12px;
+      color: #fb7185;
+      min-height: 16px;
+    }
+  </style>
+</head>
+<body>
+  <main class="panel">
+    <div class="top">
+      <div class="brand">B2K <span>BOT</span></div>
+      <div id="statusBadge" class="pill">Hors ligne</div>
+    </div>
+
+    <div class="tabs">
+      <button type="button" id="tabPair" class="tab active">Pairing Code</button>
+      <button type="button" id="tabQr" class="tab">QR Code</button>
+    </div>
+
+    <div id="pairSection">
+      <form id="pairForm">
+        <div class="field-group">
+          <select id="dialSelect" aria-label="Indicatif pays">
+            <option value="509" selected>+509 Haïti</option>
+            <option value="1">+1 États-Unis / Canada</option>
+            <option value="33">+33 France</option>
+            <option value="32">+32 Belgique</option>
+            <option value="41">+41 Suisse</option>
+            <option value="44">+44 Royaume-Uni</option>
+            <option value="49">+49 Allemagne</option>
+            <option value="34">+34 Espagne</option>
+            <option value="39">+39 Italie</option>
+            <option value="351">+351 Portugal</option>
+            <option value="55">+55 Brésil</option>
+            <option value="52">+52 Mexique</option>
+            <option value="57">+57 Colombie</option>
+            <option value="54">+54 Argentine</option>
+            <option value="56">+56 Chili</option>
+            <option value="58">+58 Venezuela</option>
+            <option value="1809">+1-809 Rép. Dominicaine</option>
+            <option value="1876">+1-876 Jamaïque</option>
+            <option value="212">+212 Maroc</option>
+            <option value="213">+213 Algérie</option>
+            <option value="216">+216 Tunisie</option>
+            <option value="225">+225 Côte d'Ivoire</option>
+            <option value="221">+221 Sénégal</option>
+            <option value="237">+237 Cameroun</option>
+            <option value="243">+243 RD Congo</option>
+            <option value="242">+242 Congo</option>
+            <option value="261">+261 Madagascar</option>
+            <option value="27">+27 Afrique du Sud</option>
+            <option value="234">+234 Nigeria</option>
+            <option value="254">+254 Kenya</option>
+            <option value="20">+20 Égypte</option>
+            <option value="966">+966 Arabie Saoudite</option>
+            <option value="971">+971 Émirats Arabes Unis</option>
+            <option value="90">+90 Turquie</option>
+            <option value="91">+91 Inde</option>
+            <option value="86">+86 Chine</option>
+            <option value="81">+81 Japon</option>
+            <option value="82">+82 Corée du Sud</option>
+            <option value="61">+61 Australie</option>
+            <option value="64">+64 Nouvelle-Zélande</option>
+            <option value="custom">Autre indicatif...</option>
+          </select>
+          <input id="phoneInput" type="tel" inputmode="numeric" placeholder="Numéro (sans 0)" required />
+        </div>
+
+        <div id="customDialWrap" class="custom-code-wrap">
+          <input id="customDialInput" type="text" inputmode="numeric" placeholder="Indicatif ex: 509, 1, 229..." />
+        </div>
+
+        <button id="pairBtn" class="btn-primary" type="submit">Obtenir le code</button>
+        <div id="pairErr" class="err"></div>
+      </form>
+
+      <div id="pairResult" class="box" style="display:none;">
+        <div style="font-size:12px;color:var(--muted);">CODE DE LIAISON</div>
+        <div id="pairCodeValue" class="pair-code">--------</div>
+        <div class="hint">
+          WhatsApp &gt; Appareils connectés &gt; Connecter un appareil &gt; Se connecter avec le numéro de téléphone.
+        </div>
+      </div>
+    </div>
+
+    <div id="qrSection" class="qr-wrap">
+      <div class="box">
+        <img id="qrImg" alt="QR Code B2K BOT" style="display:none;" />
+        <div id="qrPlaceholder" class="hint">En attente du QR code depuis le serveur...</div>
+        <div class="hint">
+          Scanne avec WhatsApp &gt; Appareils connectés &gt; Connecter un appareil.
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <script>
+    const tabPair = document.getElementById('tabPair');
+    const tabQr = document.getElementById('tabQr');
+    const pairSection = document.getElementById('pairSection');
+    const qrSection = document.getElementById('qrSection');
+    const dialSelect = document.getElementById('dialSelect');
+    const customDialWrap = document.getElementById('customDialWrap');
+    const customDialInput = document.getElementById('customDialInput');
+    const phoneInput = document.getElementById('phoneInput');
+    const pairForm = document.getElementById('pairForm');
+    const pairBtn = document.getElementById('pairBtn');
+    const pairErr = document.getElementById('pairErr');
+    const pairResult = document.getElementById('pairResult');
+    const pairCodeValue = document.getElementById('pairCodeValue');
+    const qrImg = document.getElementById('qrImg');
+    const qrPlaceholder = document.getElementById('qrPlaceholder');
+    const statusBadge = document.getElementById('statusBadge');
+
+    tabPair.addEventListener('click', () => {
+      tabPair.classList.add('active');
+      tabQr.classList.remove('active');
+      pairSection.style.display = 'block';
+      qrSection.style.display = 'none';
+    });
+
+    tabQr.addEventListener('click', () => {
+      tabQr.classList.add('active');
+      tabPair.classList.remove('active');
+      qrSection.style.display = 'block';
+      pairSection.style.display = 'none';
+    });
+
+    dialSelect.addEventListener('change', () => {
+      customDialWrap.style.display = dialSelect.value === 'custom' ? 'block' : 'none';
+    });
+
+    pairForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      pairErr.textContent = '';
+      pairResult.style.display = 'none';
+
+      const dial = dialSelect.value === 'custom'
+        ? customDialInput.value.replace(/\D/g, '')
+        : dialSelect.value.replace(/\D/g, '');
+      const local = phoneInput.value.replace(/\D/g, '').replace(/^0+/, '');
+      const fullNumber = `${dial}${local}`;
+
+      if (!dial || local.length < 6) {
+        pairErr.textContent = 'Vérifie l’indicatif et le numéro de téléphone.';
+        return;
+      }
+
+      pairBtn.disabled = true;
+      pairBtn.textContent = 'Génération...';
+
+      try {
+        const res = await fetch('/api/pair', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ phone: fullNumber }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.code) {
+          throw new Error(data.error || 'Échec de génération du code.');
+        }
+        pairCodeValue.textContent = data.code;
+        pairResult.style.display = 'block';
+      } catch (err) {
+        pairErr.textContent = err.message;
+      } finally {
+        pairBtn.disabled = false;
+        pairBtn.textContent = 'Obtenir le code';
+      }
+    });
+
+    async function refreshStatus() {
+      try {
+        const res = await fetch('/api/status');
+        const data = await res.json();
+        if (data.status === 'open') {
+          statusBadge.textContent = 'Connecté';
+        } else if (data.status === 'qr') {
+          statusBadge.textContent = 'QR Prêt';
+        } else {
+          statusBadge.textContent = 'En attente';
+        }
+
+        if (data.qr) {
+          qrImg.src = data.qr;
+          qrImg.style.display = 'inline-block';
+          qrPlaceholder.style.display = 'none';
+        } else if (data.status === 'open') {
+          qrImg.style.display = 'none';
+          qrPlaceholder.style.display = 'block';
+          qrPlaceholder.textContent = 'Compte déjà connecté.';
+        }
+      } catch {}
+    }
+
+    refreshStatus();
+    setInterval(refreshStatus, 4000);
+  </script>
+</body>
+</html>
