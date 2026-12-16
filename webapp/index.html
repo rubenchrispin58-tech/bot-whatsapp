@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Jumelage WhatsApp — Test Bot</title>
+  <style>
+    :root {
+      --bg: #0b0f0d;
+      --card: #121916;
+      --accent: #22c55e;
+      --text: #f3f4f6;
+      --muted: #9ca3af;
+      --border: #24302a;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      padding: 20px;
+      font-family: system-ui, -apple-system, sans-serif;
+      background: radial-gradient(circle at top, #14261d, var(--bg) 65%);
+      color: var(--text);
+    }
+    .card {
+      width: 100%;
+      max-width: 420px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 24px;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+    }
+    .badge {
+      display: inline-block;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--accent);
+      background: rgba(34, 197, 94, 0.12);
+      border: 1px solid rgba(34, 197, 94, 0.3);
+      padding: 4px 10px;
+      border-radius: 999px;
+      margin-bottom: 12px;
+    }
+    h1 {
+      margin: 0 0 6px;
+      font-size: 22px;
+    }
+    p {
+      margin: 0 0 20px;
+      font-size: 14px;
+      color: var(--muted);
+      line-height: 1.45;
+    }
+    .row {
+      display: flex;
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    select, input {
+      background: #0d1310;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px 14px;
+      font-size: 15px;
+      outline: none;
+    }
+    select {
+      width: 112px;
+    }
+    input {
+      flex: 1;
+      min-width: 0;
+    }
+    select:focus, input:focus {
+      border-color: var(--accent);
+    }
+    button {
+      width: 100%;
+      padding: 13px;
+      border: none;
+      border-radius: 12px;
+      background: var(--accent);
+      color: #052e16;
+      font-weight: 700;
+      font-size: 15px;
+      cursor: pointer;
+    }
+    button:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+    }
+    .result {
+      margin-top: 18px;
+      padding: 14px;
+      border-radius: 12px;
+      background: #0d1310;
+      border: 1px solid var(--border);
+      text-align: center;
+      display: none;
+    }
+    .code {
+      font-size: 26px;
+      font-weight: 800;
+      letter-spacing: 4px;
+      color: var(--accent);
+      margin-top: 6px;
+      user-select: all;
+    }
+    .error {
+      color: #f87171;
+      font-size: 13px;
+      margin-top: 12px;
+      min-height: 18px;
+    }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <span class="badge">JUMELAGE WHATSAPP</span>
+    <h1>Connecter un numéro</h1>
+    <p>Choisis l'indicatif et entre ton numéro sans le 0 initial pour demander un code d'appairage.</p>
+
+    <form id="pairForm">
+      <div class="row">
+        <select id="countryCode" aria-label="Indicatif pays">
+          <option value="509" selected>+509 (HT)</option>
+          <option value="33">+33 (FR)</option>
+          <option value="1">+1 (US/CA)</option>
+          <option value="225">+225 (CI)</option>
+          <option value="237">+237 (CM)</option>
+        </select>
+        <input
+          id="phoneInput"
+          type="tel"
+          inputmode="numeric"
+          placeholder="3X XX XXXX"
+          required
+        />
+      </div>
+      <button id="submitBtn" type="submit">Générer le code</button>
+      <div id="errorBox" class="error"></div>
+    </form>
+
+    <div id="resultBox" class="result">
+      <div>Code d'appairage WhatsApp :</div>
+      <div id="codeDisplay" class="code">--------</div>
+      <p style="margin: 10px 0 0; font-size: 12px;">
+        WhatsApp &gt; Appareils connectés &gt; Connecter un appareil &gt; Se connecter avec le numéro de téléphone.
+      </p>
+    </div>
+  </main>
+
+  <script>
+    const form = document.getElementById('pairForm');
+    const countryEl = document.getElementById('countryCode');
+    const phoneEl = document.getElementById('phoneInput');
+    const btn = document.getElementById('submitBtn');
+    const errorBox = document.getElementById('errorBox');
+    const resultBox = document.getElementById('resultBox');
+    const codeDisplay = document.getElementById('codeDisplay');
+
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      errorBox.textContent = '';
+      resultBox.style.display = 'none';
+
+      const localDigits = phoneEl.value.replace(/\D/g, '').replace(/^0+/, '');
+      const fullPhone = `${countryEl.value}${localDigits}`;
+
+      if (localDigits.length < 6) {
+        errorBox.textContent = 'Entre un numéro valide.';
+        return;
+      }
+
+      btn.disabled = true;
+      btn.textContent = 'Connexion en cours...';
+
+      try {
+        const res = await fetch('/api/pair', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ phone: fullPhone }),
+        });
+        const data = await res.json();
+
+        if (!res.ok || !data.code) {
+          throw new Error(data.error || 'Impossible de générer le code.');
+        }
+
+        codeDisplay.textContent = data.code;
+        resultBox.style.display = 'block';
+      } catch (err) {
+        errorBox.textContent = err.message;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Générer le code';
+      }
+    });
+  </script>
+</body>
+</html>
