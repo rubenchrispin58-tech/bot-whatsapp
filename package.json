@@ -1,14 +1,19 @@
 {
   "name": "b2k-bot",
-  "version": "1.0.0",
+  "version": "2.0.0",
+  "description": "B2K BOT - Liaison WhatsApp + .vv / .vv2 / anti-delete / statuts",
+  "type": "module",
   "main": "index.js",
   "scripts": {
     "start": "node index.js"
   },
+  "engines": {
+    "node": ">=18"
+  },
   "dependencies": {
-    "@whiskeysockets/baileys": "^6.7.0",
-    "express": "^4.21.0",
-    "pino": "^9.0.0",
+    "@whiskeysockets/baileys": "^6.7.9",
+    "express": "^4.19.2",
+    "pino": "^9.3.2",
     "qrcode": "^1.5.4"
   }
 }
