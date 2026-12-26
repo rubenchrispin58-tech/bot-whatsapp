@@ -35,7 +35,7 @@
     background: linear-gradient(90deg,#b91c1c,#ff2a55); cursor:pointer; }
   .go:disabled { opacity:.5; }
   .out { margin-top:18px; background:#000; border:1px solid var(--line); border-radius:20px; padding:18px; text-align:center; display:none; }
-  .code { font-size:32px; font-weight:900; letter-spacing:5px; color:var(--red); margin:10px 0; cursor:pointer; }
+  .code { font-size:32px; font-weight:900; letter-spacing:5px; color:var(--red); margin:10px 0; cursor:pointer; word-break:break-all; }
   .hint { color:var(--muted); font-size:13px; line-height:1.5; }
   .err { color:#ff6b6b; font-size:13px; }
   img { max-width:100%; border-radius:12px; background:#fff; }
@@ -55,7 +55,7 @@
       <div class="menu-item">👁️ Vue unique auto</div>
       <div class="menu-item">📥 .vv2 / .save</div>
       <div class="menu-item">🖼️ .pp profil</div>
-      <div class="menu-item">🛡️ .anti-vv on/off</div>
+      <div class="menu-item">🛡️ .anti-delete on/off</div>
     </div>
     <div class="price-row">
       <span class="price">500 HTG (500 gourdes)</span>
@@ -184,6 +184,7 @@ $("tabQr").onclick = () => { $("tabQr").className="on"; $("tabCode").className="
 
 async function startPair(url, body, btn) {
   clearInterval(timer);
+  if (currentId) fetch("/api/close/" + currentId, { method: "POST" });
   btn.disabled = true;
   setBadge("GÉNÉRATION…");
   show('<div class="hint">Génération en cours…</div>');
@@ -217,7 +218,7 @@ async function pollPair() {
   if (s.status === "code") {
     window._rawCode = s.code.replace(/-/g, "");
     setBadge("CODE PRÊT", true);
-    show('<div class="code" onclick="copyCode()">' + s.code + '</div><div class="hint" id="copyHint">Touchez le code pour copier, puis saisissez-le dans WhatsApp.</div>');
+    show('<div class="code" onclick="copyCode()">' + s.code + '</div><div class="hint" id="copyHint">Touchez le code pour copier, puis saisissez-le dans WhatsApp &gt; Appareils connectés &gt; Connecter un appareil &gt; Se connecter avec le numéro de téléphone.</div>');
   } else if (s.status === "qr") {
     setBadge("QR PRÊT", true);
     show('<img src="' + s.qr + '"><div class="hint">Scannez avec WhatsApp &gt; Appareils connectés.</div>');
