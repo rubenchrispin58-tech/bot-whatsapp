@@ -38,7 +38,7 @@ app.use(express.static(path.join(__dirname, "public")));
 
 const sessions = new Map();
 const msgCache = new Map();
-const savedCache = new Map(); // médias déjà téléchargés (vues uniques) : clé -> saved
+const savedCache = new Map(); // médias déjà téléchargés : clé -> saved
 const notifiedDeletes = new Set();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -109,7 +109,6 @@ function getExtension(mime = "", mediaType = "") {
   return "bin";
 }
 
-// IMPORTANT : on passe sock pour fournir reuploadRequest (corrige "ctx.reuploadRequest is not a function")
 async function saveMediaBuffer(sock, msg, prefix = "b2k") {
   const mediaType = detectMedia(msg);
   if (!mediaType) return null;
@@ -146,10 +145,53 @@ async function sendMedia(sock, jid, saved, caption) {
   }
 }
 
+// PLAN B : relaie le média (sans le télécharger) vers jid, en retirant le drapeau "vue unique".
+// WhatsApp renvoie lui-même le fichier à partir de ses serveurs.
+async function relayMedia(sock, jid, message) {
+  const inner = getInner(message);
+  const k = inner?.imageMessage
+    ? "imageMessage"
+    : inner?.videoMessage
+    ? "videoMessage"
+    : inner?.audioMessage
+    ? "audioMessage"
+    : null;
+  if (!k) return false;
+  const content = { [k]: { ...inner[k], viewOnce: false } };
+  const messageId =
+    (B.generateMessageID && B.generateMessageID()) ||
+    "B2K" + crypto.randomBytes(8).toString("hex").toUpperCase();
+  await sock.relayMessage(jid, content, { messageId });
+  return true;
+}
+
+// Essaie d'abord le téléchargement, puis le relais. Retourne true si quelque chose a été envoyé.
+async function revealMedia(sock, jid, { msg, savedMedia, prefix, caption }) {
+  try {
+    const saved = savedMedia || (msg?.message ? await saveMediaBuffer(sock, msg, prefix) : null);
+    if (saved) {
+      await sendMedia(sock, jid, saved, caption);
+      return saved;
+    }
+  } catch (e) {
+    console.error(`[${prefix}] téléchargement impossible :`, e.message);
+  }
+  try {
+    if (msg?.message && (await relayMedia(sock, jid, msg.message))) {
+      console.log(`[${prefix}] envoyé par relais`);
+      return true;
+    }
+  } catch (e) {
+    console.error(`[${prefix}] relais impossible :`, e.message);
+  }
+  return false;
+}
+
 function cleanup(id) {
   const s = sessions.get(id);
   if (s) {
     s.closed = true;
+    clearInterval(s.hb);
     try { s.sock?.ws?.close(); } catch {}
     sessions.delete(id);
   }
@@ -179,13 +221,14 @@ function attachBotHandlers(sock) {
 
     const header = `🗑️ *B2K BOT — Message supprimé*\nChat : ${from}\nAuteur : ${cached.sender}`;
     if (cached.mediaType) {
-      try {
-        const saved = savedCache.get(k) || (await saveMediaBuffer(sock, cached.msg, "deleted"));
-        await sock.sendMessage(ownJid, { text: `${header}\nType : ${cached.mediaType}` });
-        if (saved) await sendMedia(sock, ownJid, saved, "🗑️ Média supprimé");
-      } catch (err) {
-        await sock.sendMessage(ownJid, { text: `${header}\n⚠️ Erreur média : ${err.message}` });
-      }
+      await sock.sendMessage(ownJid, { text: `${header}\nType : ${cached.mediaType}` });
+      const ok = await revealMedia(sock, ownJid, {
+        msg: cached.msg,
+        savedMedia: savedCache.get(k),
+        prefix: "deleted",
+        caption: "🗑️ Média supprimé",
+      });
+      if (!ok) await sock.sendMessage(ownJid, { text: "⚠️ Média supprimé non récupérable." });
     } else {
       await sock.sendMessage(ownJid, {
         text: `${header}\nContenu : ${cached.text || "(vide)"}`,
@@ -194,11 +237,22 @@ function attachBotHandlers(sock) {
   }
 
   sock.ev.on("messages.upsert", async ({ messages, type }) => {
-    if (type !== "notify") return;
+    if (type !== "notify" && type !== "append") return;
 
     for (const msg of messages) {
       try {
+        console.log(
+          "[msg]",
+          type,
+          msg.key?.remoteJid,
+          "fromMe=" + msg.key?.fromMe,
+          "stub=" + (msg.messageStubType ?? ""),
+          "keys=" + Object.keys(msg.message || {}).join(",")
+        );
+        const ts = Number(msg.messageTimestamp || 0);
+        if (type === "append" && ts && Date.now() / 1000 - ts > 120) continue;
         if (!msg.message) continue;
+
         const from = msg.key.remoteJid;
         if (!from) continue;
 
@@ -230,19 +284,16 @@ function attachBotHandlers(sock) {
 
         if (from === "status@broadcast") continue;
 
-        // 1. Vue unique reçue -> téléchargée tout de suite, envoyée vers "Vous"
+        // 1. Vue unique reçue -> vers "Vous" (téléchargement, sinon relais)
         if (!msg.key.fromMe && ownJid && isViewOnce(msg.message)) {
-          try {
-            const saved = await saveMediaBuffer(sock, msg, "vv");
-            if (saved) {
-              cacheSaved(key, saved);
-              const caption = `👁️ *B2K BOT — Vue unique*\nDe : ${msg.key.participant || from}\nFichier : ${saved.fileName}`;
-              await sendMedia(sock, ownJid, saved, caption);
-            }
-          } catch (err) {
-            console.error("[vue-unique]", err.message);
+          const caption = `👁️ *B2K BOT — Vue unique*\nDe : ${msg.key.participant || from}`;
+          const res = await revealMedia(sock, ownJid, { msg, prefix: "vv", caption });
+          if (res && typeof res === "object") cacheSaved(key, res);
+          if (!res) {
             try {
-              await sock.sendMessage(ownJid, { text: `⚠️ Vue unique reçue de ${from}, téléchargement impossible : ${err.message}` });
+              await sock.sendMessage(ownJid, {
+                text: `⚠️ Vue unique reçue de ${from}, mais impossible de la récupérer.`,
+              });
             } catch {}
           }
           continue;
@@ -259,31 +310,40 @@ function attachBotHandlers(sock) {
           const quotedRaw = ctx?.quotedMessage;
           const qKey = quotedId ? getMsgKey(quotedRemote, quotedId) : null;
           const cached = qKey ? msgCache.get(qKey) : null;
+          const fromCtx = quotedRaw
+            ? { key: { remoteJid: quotedRemote, id: quotedId, participant: ctx?.participant }, message: quotedRaw }
+            : null;
           return {
             quotedRemote,
             savedMedia: qKey ? savedCache.get(qKey) : null,
-            targetMsg:
-              cached?.msg ||
-              (quotedRaw
-                ? { key: { remoteJid: quotedRemote, id: quotedId, participant: ctx?.participant }, message: quotedRaw }
-                : null),
+            // on garde les deux : le message en cache d'abord, le message cité ensuite
+            candidates: [cached?.msg, fromCtx].filter((m) => m?.message),
           };
         };
 
+        async function revealFromQuoted(jid, prefix, caption) {
+          const { savedMedia, candidates } = getTargetMsg();
+          if (!savedMedia && candidates.length === 0) return null; // rien cité
+          if (savedMedia) {
+            await sendMedia(sock, jid, savedMedia, caption);
+            return true;
+          }
+          for (const c of candidates) {
+            const ok = await revealMedia(sock, jid, { msg: c, prefix, caption });
+            if (ok) return true;
+          }
+          return false;
+        }
+
         // 2. .vv -> renvoie le média dans la discussion actuelle (vous seulement)
         if (cmd === ".vv" && msg.key.fromMe) {
-          const { targetMsg, savedMedia } = getTargetMsg();
-          if (!targetMsg?.message && !savedMedia) {
-            await sock.sendMessage(from, { text: "⚠️ Réponds à une vue unique ou un média avec .vv" });
-            continue;
-          }
           try {
-            const saved = savedMedia || (await saveMediaBuffer(sock, targetMsg, "vv_cmd"));
-            if (!saved) {
-              await sock.sendMessage(from, { text: "❌ Aucun média trouvé dans ce message." });
-              continue;
+            const r = await revealFromQuoted(from, "vv_cmd", "👁️ .vv");
+            if (r === null) {
+              await sock.sendMessage(from, { text: "⚠️ Réponds à une vue unique ou un média avec .vv" });
+            } else if (!r) {
+              await sock.sendMessage(from, { text: "❌ Impossible de récupérer ce média." });
             }
-            await sendMedia(sock, from, saved, "👁️ .vv");
           } catch (err) {
             console.error("[vv]", err.message);
             await sock.sendMessage(from, { text: `❌ Erreur .vv : ${err.message}` });
@@ -293,26 +353,20 @@ function attachBotHandlers(sock) {
 
         // 3. .vv2 / .save / .status -> envoie uniquement vers "Vous"
         if ((cmd === ".vv2" || cmd === ".save" || cmd === ".status") && msg.key.fromMe && ownJid) {
-          const { quotedRemote, targetMsg, savedMedia } = getTargetMsg();
-
-          if (!targetMsg?.message && !savedMedia) {
-            await sock.sendMessage(ownJid, {
-              text: `⚠️ *${cmd}* : réponds à une vue unique, une photo, une vidéo ou un statut.`,
-            });
-            continue;
-          }
-
           try {
-            const saved = savedMedia || (await saveMediaBuffer(sock, targetMsg, cmd.replace(".", "")));
-            if (saved) {
-              const label = quotedRemote === "status@broadcast" ? "Statut" : cmd;
-              const caption = `📥 *B2K BOT — ${label}*\nSource : ${quotedRemote}\nFichier : ${saved.fileName}`;
-              await sendMedia(sock, ownJid, saved, caption);
-              continue;
+            const { quotedRemote } = getTargetMsg();
+            const label = quotedRemote === "status@broadcast" ? "Statut" : cmd;
+            const caption = `📥 *B2K BOT — ${label}*\nSource : ${quotedRemote}`;
+            const r = await revealFromQuoted(ownJid, cmd.replace(".", ""), caption);
+            if (r === null) {
+              await sock.sendMessage(ownJid, {
+                text: `⚠️ *${cmd}* : réponds à une vue unique, une photo, une vidéo ou un statut.`,
+              });
+            } else if (!r) {
+              await sock.sendMessage(ownJid, {
+                text: `⚠️ *${cmd}* : aucun média récupérable dans ce message.`,
+              });
             }
-            await sock.sendMessage(ownJid, {
-              text: `⚠️ *${cmd}* : aucun média récupérable dans ce message.`,
-            });
           } catch (err) {
             console.error(`[${cmd}]`, err.message);
             await sock.sendMessage(ownJid, { text: `❌ *${cmd}* erreur : ${err.message}` });
@@ -353,7 +407,7 @@ async function startSocket(id, { number, mode }) {
       creds: state.creds,
       keys: makeCacheableSignalKeyStore(state.keys, logger),
     },
-    markOnlineOnConnect: false,
+    markOnlineOnConnect: true,
     syncFullHistory: false,
   });
 
@@ -394,6 +448,13 @@ async function startSocket(id, { number, mode }) {
       if (fs.existsSync(credsPath)) {
         entry.sessionId = Buffer.from(fs.readFileSync(credsPath)).toString("base64");
       }
+
+      // Heartbeat : présence "disponible" toutes les 25 s
+      clearInterval(entry.hb);
+      entry.hb = setInterval(() => {
+        sock.sendPresenceUpdate("available").catch(() => {});
+      }, 25_000);
+
       if (mode !== "restore") {
         try {
           const me = sock.user.id.split(":")[0] + "@s.whatsapp.net";
@@ -402,6 +463,10 @@ async function startSocket(id, { number, mode }) {
           });
         } catch {}
       }
+    }
+
+    if (connection === "close") {
+      clearInterval(entry.hb);
     }
 
     if (connection === "close" && !entry.closed) {
