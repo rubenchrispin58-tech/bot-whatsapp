@@ -29,6 +29,8 @@ const SESSIONS_DIR = process.env.SESSIONS_DIR || path.join(__dirname, "sessions"
 const MEDIA_DIR = path.join(__dirname, "media_saved");
 const TG_TOKEN = (process.env.TELEGRAM_BOT_TOKEN || "").trim();
 const TG_ADMIN = (process.env.TELEGRAM_ADMIN_ID || "").trim();
+const TG_ADMIN_PASSWORD = (process.env.TELEGRAM_ADMIN_PASSWORD || "").trim();
+const TG_ADMINS_FILE = path.join(SESSIONS_DIR, "tg_admins.json");
 const logger = pino({ level: "silent" });
 
 fs.mkdirSync(SESSIONS_DIR, { recursive: true });
@@ -48,6 +50,28 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 let tgOffset = 0;
 
+function loadTgAdmins() {
+  const set = new Set(TG_ADMIN ? [String(TG_ADMIN)] : []);
+  try {
+    if (fs.existsSync(TG_ADMINS_FILE)) {
+      const saved = JSON.parse(fs.readFileSync(TG_ADMINS_FILE, "utf8"));
+      if (Array.isArray(saved)) {
+        for (const id of saved) set.add(String(id));
+      }
+    }
+  } catch {}
+  return set;
+}
+
+function saveTgAdmins(set) {
+  try {
+    fs.writeFileSync(TG_ADMINS_FILE, JSON.stringify([...set]), "utf8");
+  } catch {}
+}
+
+const tgAuthedChats = loadTgAdmins();
+const tgAwaitingPassword = new Set();
+
 // ---- Telegram Admin Approval ----
 async function tgRequest(method, body) {
   if (!TG_TOKEN) return null;
@@ -60,7 +84,7 @@ async function tgRequest(method, body) {
 }
 
 async function sendApprovalToTelegram(reqItem) {
-  if (!TG_TOKEN || !TG_ADMIN) return false;
+  if (!TG_TOKEN || tgAuthedChats.size === 0) return false;
   const label = reqItem.mode === "qr" ? "QR Code" : `Pairing Code (+${reqItem.number})`;
   const text =
     `🔐 *B2K BOT — Demande de connexion*\n\n` +
@@ -68,25 +92,29 @@ async function sendApprovalToTelegram(reqItem) {
     `• ID : \`${reqItem.approvalId}\`\n\n` +
     `Un appareil veut se connecter. Approuver ?`;
 
-  const data = await tgRequest("sendMessage", {
-    chat_id: TG_ADMIN,
-    text,
-    parse_mode: "Markdown",
-    reply_markup: {
-      inline_keyboard: [
-        [
-          { text: "✅ Approuver", callback_data: `approve:${reqItem.approvalId}` },
-          { text: "❌ Refuser", callback_data: `reject:${reqItem.approvalId}` },
+  let sentAny = false;
+  for (const chatId of tgAuthedChats) {
+    const data = await tgRequest("sendMessage", {
+      chat_id: chatId,
+      text,
+      parse_mode: "Markdown",
+      reply_markup: {
+        inline_keyboard: [
+          [
+            { text: "✅ Approuver", callback_data: `approve:${reqItem.approvalId}` },
+            { text: "❌ Refuser", callback_data: `reject:${reqItem.approvalId}` },
+          ],
         ],
-      ],
-    },
-  });
-  return Boolean(data?.ok);
+      },
+    });
+    if (data?.ok) sentAny = true;
+  }
+  return sentAny;
 }
 
 function startTelegramPoller() {
-  if (!TG_TOKEN || !TG_ADMIN) {
-    console.log("[tg] TELEGRAM_BOT_TOKEN ou TELEGRAM_ADMIN_ID manquant.");
+  if (!TG_TOKEN) {
+    console.log("[tg] TELEGRAM_BOT_TOKEN manquant.");
     return;
   }
 
@@ -99,9 +127,64 @@ function startTelegramPoller() {
 
       for (const upd of data.result) {
         tgOffset = upd.update_id + 1;
+
+        // 1. Authentification admin par /start + mot de passe
+        const msg = upd.message;
+        if (msg?.text && msg.chat?.id != null) {
+          const chatId = String(msg.chat.id);
+          const txt = msg.text.trim();
+
+          if (txt === "/start") {
+            if (tgAuthedChats.has(chatId)) {
+              await tgRequest("sendMessage", {
+                chat_id: chatId,
+                text: "✅ Tu es déjà autorisé à approuver ou refuser les connexions B2K BOT.",
+              });
+            } else if (!TG_ADMIN_PASSWORD) {
+              await tgRequest("sendMessage", {
+                chat_id: chatId,
+                text: "⚠️ Ajoute TELEGRAM_ADMIN_PASSWORD dans Render pour activer la connexion admin.",
+              });
+            } else {
+              tgAwaitingPassword.add(chatId);
+              await tgRequest("sendMessage", {
+                chat_id: chatId,
+                text: "🔐 Envoie le mot de passe administrateur pour pouvoir approuver ou refuser :",
+              });
+            }
+            continue;
+          }
+
+          if (tgAwaitingPassword.has(chatId)) {
+            if (TG_ADMIN_PASSWORD && txt === TG_ADMIN_PASSWORD) {
+              tgAwaitingPassword.delete(chatId);
+              tgAuthedChats.add(chatId);
+              saveTgAdmins(tgAuthedChats);
+              await tgRequest("sendMessage", {
+                chat_id: chatId,
+                text: "✅ Mot de passe valide. Tu recevras maintenant les demandes Approuver / Refuser.",
+              });
+            } else {
+              await tgRequest("sendMessage", {
+                chat_id: chatId,
+                text: "❌ Mot de passe incorrect. Réessaie.",
+              });
+            }
+            continue;
+          }
+        }
+
+        // 2. Boutons inline Approuver / Refuser
         const cq = upd.callback_query;
         if (!cq?.data) continue;
-        if (String(cq.from?.id) !== String(TG_ADMIN)) continue;
+        const fromId = String(cq.from?.id || "");
+        if (!tgAuthedChats.has(fromId)) {
+          await tgRequest("answerCallbackQuery", {
+            callback_query_id: cq.id,
+            text: "Non autorisé. Fais /start d'abord.",
+          });
+          continue;
+        }
 
         const [action, approvalId] = cq.data.split(":");
         const item = pendingApprovals.get(approvalId);
@@ -654,7 +737,9 @@ async function createPendingRequest({ number, mode }) {
   if (!sent) {
     cleanup(id);
     pendingApprovals.delete(approvalId);
-    throw new Error("Telegram non configuré (TELEGRAM_BOT_TOKEN / TELEGRAM_ADMIN_ID).");
+    throw new Error(
+      "Admin Telegram non connecté. Fais /start sur ton bot Telegram puis envoie le mot de passe."
+    );
   }
 
   return { id, approvalId };
