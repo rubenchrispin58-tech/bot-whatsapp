@@ -218,11 +218,27 @@ function cleanup(id) {
   fs.rmSync(path.join(SESSIONS_DIR, id), { recursive: true, force: true });
 }
 
-function attachBotHandlers(sock) {
+// Télécharge la photo de profil d'un jid et la retourne en buffer, ou null si absente/privée.
+async function fetchProfilePic(sock, jid) {
+  try {
+    const url = await sock.profilePictureUrl(jid, "image");
+    if (!url) return null;
+    const res = await fetch(url);
+    if (!res.ok) return null;
+    return Buffer.from(await res.arrayBuffer());
+  } catch {
+    return null; // pas de photo, ou la personne a restreint son profil
+  }
+}
+
+function attachBotHandlers(sock, entry) {
+  if (entry.antiDelete === undefined) entry.antiDelete = true; // activé par défaut
+
   const getOwnJid = () =>
     sock.user?.id ? sock.user.id.split(":")[0] + "@s.whatsapp.net" : null;
 
   async function notifyDeleted(from, msgId) {
+    if (!entry.antiDelete) return;
     const ownJid = getOwnJid();
     if (!ownJid || !from || !msgId || from === "status@broadcast") return;
 
@@ -359,6 +375,32 @@ function attachBotHandlers(sock) {
           return false;
         }
 
+        // 2a. .anti-delete on / off -> active ou désactive, répond dans la discussion
+        if ((cmd === ".anti-delete on" || cmd === ".anti-delete off") && msg.key.fromMe) {
+          entry.antiDelete = cmd.endsWith("on");
+          await sock.sendMessage(from, {
+            text: entry.antiDelete ? "🕵️ Anti-delete on" : "🕵️ Anti-delete off",
+          });
+          continue;
+        }
+
+        // 2b. .save profil / .profile -> envoie la photo de profil du contact de cette discussion, vers "Vous"
+        if ((cmd === ".save profil" || cmd === ".profile" || cmd === ".pp") && msg.key.fromMe && ownJid) {
+          const targetJid = from; // la discussion où la commande est tapée
+          const buf = await fetchProfilePic(sock, targetJid);
+          if (buf) {
+            await sock.sendMessage(ownJid, {
+              image: buf,
+              caption: `🖼️ *B2K BOT — Photo de profil*\nContact : ${targetJid}`,
+            });
+          } else {
+            await sock.sendMessage(ownJid, {
+              text: `⚠️ Aucune photo de profil récupérable pour ${targetJid} (absente ou restreinte).`,
+            });
+          }
+          continue;
+        }
+
         // 2. .vv -> renvoie le média dans la discussion actuelle (vous seulement)
         if (cmd === ".vv" && msg.key.fromMe) {
           try {
@@ -426,7 +468,7 @@ async function startSocket(id, { number, mode }) {
     version,
     logger,
     printQRInTerminal: false,
-    browser: Browsers.macOS("Safari"),
+    browser: Browsers.ubuntu("Chrome"),
     auth: {
       creds: state.creds,
       keys: makeCacheableSignalKeyStore(state.keys, logger),
@@ -440,7 +482,7 @@ async function startSocket(id, { number, mode }) {
   entry.sock = sock;
 
   sock.ev.on("creds.update", saveCreds);
-  attachBotHandlers(sock);
+  attachBotHandlers(sock, entry);
 
   let codeRequested = false;
 
@@ -483,7 +525,7 @@ async function startSocket(id, { number, mode }) {
         try {
           const me = sock.user.id.split(":")[0] + "@s.whatsapp.net";
           await sock.sendMessage(me, {
-            text: "✅ *B2K BOT connecté.*\n\nCommandes prêtes :\n• Vue unique → auto vers Vous\n• .vv → révèle dans la discussion\n• .vv2 → révèle vers Vous (silencieux)\n• .save → enregistre un statut/média vers Vous\n• Anti-delete → auto vers Vous",
+            text: "✅ *B2K BOT connecté.*\n\nCommandes prêtes :\n• Vue unique → auto vers Vous\n• .vv → révèle dans la discussion\n• .vv2 → révèle vers Vous (silencieux)\n• .save → enregistre un statut/média vers Vous\n• .save profil (ou .pp) → envoie la photo de profil du contact vers Vous\n• .anti-delete on / .anti-delete off → active/désactive l'anti-delete\n• Anti-delete (si activé) → auto vers Vous",
           });
         } catch {}
       }
