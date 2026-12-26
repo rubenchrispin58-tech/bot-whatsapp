@@ -39,6 +39,7 @@ app.use(express.static(path.join(__dirname, "public")));
 const sessions = new Map();
 const msgCache = new Map();
 const savedCache = new Map(); // médias déjà téléchargés : clé -> saved
+const idIndex = new Map(); // messageId seul -> clé complète (jid:id), pour retrouver malgré les variantes @lid / @s.whatsapp.net
 const notifiedDeletes = new Set();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -49,11 +50,30 @@ function getMsgKey(jid, id) {
 function cacheMsg(key, value) {
   msgCache.set(key, value);
   if (msgCache.size > 2000) msgCache.delete(msgCache.keys().next().value);
+  const id = key.split(":").pop();
+  if (id) {
+    idIndex.set(id, key);
+    if (idIndex.size > 3000) idIndex.delete(idIndex.keys().next().value);
+  }
 }
 
 function cacheSaved(key, saved) {
   savedCache.set(key, saved);
   if (savedCache.size > 30) savedCache.delete(savedCache.keys().next().value);
+  const id = key.split(":").pop();
+  if (id) idIndex.set("saved:" + id, key);
+}
+
+// Retrouve une entrée du cache par id de message seul, quelle que soit la forme du jid (@lid / @s.whatsapp.net)
+function findByMsgId(id) {
+  if (!id) return { msg: null, saved: null, key: null };
+  const directKey = idIndex.get(id);
+  const savedKey = idIndex.get("saved:" + id) || directKey;
+  return {
+    msg: directKey ? msgCache.get(directKey)?.msg : null,
+    saved: savedKey ? savedCache.get(savedKey) : null,
+    key: directKey || null,
+  };
 }
 
 function unwrapEphemeral(message) {
@@ -299,7 +319,7 @@ function attachBotHandlers(sock) {
           continue;
         }
 
-        // Récupère le message cité (copie déjà téléchargée, cache, ou quotedMessage direct)
+        // Récupère le message cité (copie déjà téléchargée, cache par id, ou quotedMessage direct)
         const getTargetMsg = () => {
           const ctx =
             base?.extendedTextMessage?.contextInfo ||
@@ -308,16 +328,20 @@ function attachBotHandlers(sock) {
           const quotedId = ctx?.stanzaId;
           const quotedRemote = ctx?.remoteJid || from;
           const quotedRaw = ctx?.quotedMessage;
-          const qKey = quotedId ? getMsgKey(quotedRemote, quotedId) : null;
-          const cached = qKey ? msgCache.get(qKey) : null;
+
+          // 1. Recherche exacte (même jid), 2. recherche par id seul (jid sous une autre forme)
+          const qKeyExact = quotedId ? getMsgKey(quotedRemote, quotedId) : null;
+          const exact = qKeyExact ? msgCache.get(qKeyExact) : null;
+          const byId = !exact ? findByMsgId(quotedId) : null;
+
           const fromCtx = quotedRaw
             ? { key: { remoteJid: quotedRemote, id: quotedId, participant: ctx?.participant }, message: quotedRaw }
             : null;
+
           return {
             quotedRemote,
-            savedMedia: qKey ? savedCache.get(qKey) : null,
-            // on garde les deux : le message en cache d'abord, le message cité ensuite
-            candidates: [cached?.msg, fromCtx].filter((m) => m?.message),
+            savedMedia: (qKeyExact ? savedCache.get(qKeyExact) : null) || byId?.saved || null,
+            candidates: [exact?.msg, byId?.msg, fromCtx].filter((m) => m?.message),
           };
         };
 
