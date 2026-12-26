@@ -12,7 +12,7 @@
     "node": ">=20"
   },
   "dependencies": {
-    "@whiskeysockets/baileys": "WhiskeySockets/Baileys",
+    "@whiskeysockets/baileys": "git+https://github.com/WhiskeySockets/Baileys.git",
     "express": "^4.19.2",
     "pino": "^9.3.2",
     "qrcode": "^1.5.4"
