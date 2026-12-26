@@ -18,22 +18,22 @@
     font-size:12px; font-weight:700; letter-spacing:2px; }
   .badge.ok { color:#3ddc84; border-color:#3ddc84; }
   .tabs { display:flex; background:#000; border:1px solid var(--line); border-radius:18px; padding:6px; margin-bottom:18px; }
-  .tabs button { flex:1; padding:14px; border:0; border-radius:14px; background:transparent; color:var(--muted); font-weight:700; font-size:15px; cursor:pointer; }
+  .tabs button { flex:1; padding:14px; border:0; border-radius:14px; background:transparent; color:var(--muted); font-weight:700; font-size:15px; }
   .tabs button.on { background:#e11d48; color:#fff; }
   .row { display:flex; gap:10px; margin-bottom:16px; }
-  input, select { background:#000; border:1px solid var(--line); color:#fff; border-radius:16px; padding:16px; font-size:16px; }
-  select { width:44%; } input { flex:1; min-width:0; }
+  input, select { background:#000; border:1px solid var(--line); color:#fff; border-radius:16px; padding:16px; font-size:17px; }
+  select { width:42%; } input { flex:1; min-width:0; }
   .go { width:100%; padding:18px; border:0; border-radius:18px; color:#fff; font-weight:800; letter-spacing:2px; font-size:16px;
-    background: linear-gradient(90deg,#c0123f,#ff2a55); cursor:pointer; }
+    background: linear-gradient(90deg,#c0123f,#ff2a55); }
   .go:disabled { opacity:.5; }
   .out { margin-top:22px; background:#000; border:1px solid var(--line); border-radius:20px; padding:20px; text-align:center; display:none; }
   .out small { color:var(--muted); letter-spacing:1px; }
-  .code { font-size:32px; font-weight:900; letter-spacing:5px; color:var(--red); margin:12px 0; word-break:break-all; }
-  .hint { color:var(--muted); font-size:13px; line-height:1.5; }
+  .code { font-size:34px; font-weight:900; letter-spacing:6px; color:var(--red); margin:12px 0; word-break:break-all; }
+  .hint { color:var(--muted); font-size:14px; line-height:1.5; }
   .err { color:#ff6b6b; }
   img { max-width:100%; border-radius:12px; background:#fff; }
   textarea { width:100%; height:90px; background:#120b0e; color:#ddd; border:1px solid var(--line); border-radius:12px; padding:10px; font-size:12px; }
-  .copy { margin-top:8px; padding:10px 16px; border:1px solid var(--red); background:transparent; color:var(--red); border-radius:12px; font-weight:700; cursor:pointer; }
+  .copy { margin-top:8px; padding:10px 16px; border:1px solid var(--red); background:transparent; color:var(--red); border-radius:12px; font-weight:700; }
   #qrpane { display:none; }
 </style>
 </head>
@@ -52,7 +52,7 @@
         <option value="509">+509 Haïti</option>
         <option value="1">+1 USA/Canada</option>
         <option value="33">+33 France</option>
-        <option value="1809">+1 809 Rép. Dom.</option>
+        <option value="1809">+1 809 Rép. Dominicaine</option>
         <option value="225">+225 Côte d'Ivoire</option>
         <option value="237">+237 Cameroun</option>
         <option value="212">+212 Maroc</option>
@@ -98,19 +98,29 @@ async function poll() {
   const r = await fetch("/api/status/" + currentId);
   const s = await r.json();
   if (s.status === "code") {
-    show('<small>CODE DE LIAISON</small><div class="code">' + s.code + '</div>' +
-      '<div class="hint">WhatsApp &gt; Appareils connectés &gt; Connecter un appareil &gt; Se connecter avec le numéro de téléphone.<br>Saisissez ce code <b>tout de suite</b>.</div>');
+    const raw = s.code.replace(/-/g, "");
+    show('<small>CODE DE LIAISON (touchez pour copier)</small>' +
+      '<div class="code" id="codeBox" style="cursor:pointer" onclick="copyCode()">' + s.code + '</div>' +
+      '<div class="hint" id="copyHint">WhatsApp &gt; Appareils connectés &gt; Connecter un appareil &gt; Se connecter avec le numéro de téléphone.<br>Saisissez ce code <b>immédiatement</b> (il expire vite).</div>');
+    window._rawCode = raw;
   } else if (s.status === "qr") {
     show('<img src="' + s.qr + '"><div class="hint">WhatsApp &gt; Appareils connectés &gt; Connecter un appareil, puis scannez.</div>');
   } else if (s.status === "connected") {
     clearInterval(timer); setBadge("CONNECTÉ", true);
-    show('<small>B2K BOT ACTIF</small>' +
-      '<div class="hint" style="margin:8px 0 12px">Commandes : <b>.vv</b>, <b>.vv2</b>, <b>.save</b>, vue unique et anti-delete actifs.</div>' +
-      (s.sessionId ? '<textarea id="sid" readonly>' + s.sessionId + '</textarea><button class="copy" onclick="navigator.clipboard.writeText($(\'sid\').value)">Copier SESSION_ID</button>' : ''));
+    show('<small>SESSION_ID</small><textarea id="sid" readonly>' + s.sessionId + '</textarea>' +
+      '<button class="copy" onclick="navigator.clipboard.writeText($(\'sid\').value)">Copier</button>' +
+      '<div class="hint" style="margin-top:12px">Gardez-le secret : il donne accès à votre compte. Collez-le dans la variable SESSION_ID de votre bot.</div>');
   } else if (s.status === "error" || s.status === "expired") {
     clearInterval(timer); setBadge("ERREUR");
     show('<div class="err">' + (s.error || "Session expirée. Recommencez.") + '</div>');
   }
+}
+
+function copyCode() {
+  if (!window._rawCode) return;
+  navigator.clipboard.writeText(window._rawCode).then(() => {
+    $("copyHint").innerHTML = '✅ Code copié ! Collez-le dans WhatsApp.';
+  });
 }
 
 $("goCode").onclick = () => {
