@@ -5,124 +5,226 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>B2K BOT</title>
 <style>
-  :root { --red:#ff2a55; --bg:#070708; --card:#120b0e; --line:#2a1219; --muted:#9a9a9f; }
+  :root { --red:#ff2a55; --bg:#070708; --card:#120b0e; --line:#2a1219; --muted:#a1a1aa; }
   * { box-sizing: border-box; }
   body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
-    background: radial-gradient(circle at top, #3a0a14, var(--bg) 60%); color:#fff;
+    background: radial-gradient(circle at top, #4a0a18, var(--bg) 62%); color:#fff;
     font-family: -apple-system, system-ui, sans-serif; padding:16px; }
-  .card { width:100%; max-width:430px; background:var(--card); border:1px solid var(--line);
-    border-radius:28px; padding:24px; }
-  .head { display:flex; justify-content:space-between; align-items:center; margin-bottom:20px; }
+  .card { width:100%; max-width:440px; background:var(--card); border:1px solid var(--line);
+    border-radius:28px; padding:24px; box-shadow:0 20px 60px rgba(0,0,0,.65); }
+  .head { display:flex; justify-content:space-between; align-items:center; margin-bottom:14px; }
   h1 { margin:0; font-size:28px; letter-spacing:2px; } h1 span { color:var(--red); }
-  .badge { border:1px solid var(--red); color:var(--red); border-radius:20px; padding:8px 14px;
-    font-size:12px; font-weight:700; letter-spacing:2px; }
+  .badge { border:1px solid var(--red); color:var(--red); border-radius:20px; padding:7px 13px;
+    font-size:11px; font-weight:800; letter-spacing:1.5px; }
   .badge.ok { color:#3ddc84; border-color:#3ddc84; }
-  .tabs { display:flex; background:#000; border:1px solid var(--line); border-radius:18px; padding:6px; margin-bottom:18px; }
-  .tabs button { flex:1; padding:14px; border:0; border-radius:14px; background:transparent; color:var(--muted); font-weight:700; font-size:15px; cursor:pointer; }
+  .hero { background:#090507; border:1px solid var(--line); border-radius:20px; padding:16px; margin-bottom:16px; }
+  .hero h2 { margin:0 0 6px; font-size:17px; color:#fff; }
+  .hero p { margin:0 0 10px; font-size:13px; color:var(--muted); line-height:1.45; }
+  .menu-list { display:grid; grid-template-columns:1fr 1fr; gap:6px; font-size:12px; color:#f4f4f5; margin-bottom:12px; }
+  .menu-item { background:#160a0e; border:1px solid #2d121a; border-radius:10px; padding:7px 9px; }
+  .price-row { display:flex; justify-content:space-between; align-items:center; border-top:1px solid var(--line); padding-top:10px; font-size:12px; }
+  .price { color:var(--red); font-weight:800; }
+  .pill { color:#3ddc84; font-weight:700; }
+  .tabs { display:flex; background:#000; border:1px solid var(--line); border-radius:18px; padding:6px; margin-bottom:14px; }
+  .tabs button { flex:1; padding:13px; border:0; border-radius:14px; background:transparent; color:var(--muted); font-weight:700; font-size:14px; cursor:pointer; }
   .tabs button.on { background:#e11d48; color:#fff; }
-  .row { display:flex; gap:10px; margin-bottom:16px; }
-  input, select { background:#000; border:1px solid var(--line); color:#fff; border-radius:16px; padding:16px; font-size:17px; }
-  select { width:42%; } input { flex:1; min-width:0; }
-  .go { width:100%; padding:18px; border:0; border-radius:18px; color:#fff; font-weight:800; letter-spacing:2px; font-size:16px;
-    background: linear-gradient(90deg,#c0123f,#ff2a55); cursor:pointer; }
+  .row { display:flex; gap:10px; margin-bottom:14px; }
+  input, select { background:#000; border:1px solid var(--line); color:#fff; border-radius:16px; padding:15px; font-size:16px; }
+  select { width:44%; } input { flex:1; min-width:0; }
+  .go { width:100%; padding:17px; border:0; border-radius:18px; color:#fff; font-weight:800; letter-spacing:1.5px; font-size:15px;
+    background: linear-gradient(90deg,#b91c1c,#ff2a55); cursor:pointer; }
   .go:disabled { opacity:.5; }
-  .out { margin-top:22px; background:#000; border:1px solid var(--line); border-radius:20px; padding:20px; text-align:center; display:none; }
-  .out small { color:var(--muted); letter-spacing:1px; }
-  .code { font-size:34px; font-weight:900; letter-spacing:6px; color:var(--red); margin:12px 0; word-break:break-all; cursor:pointer; }
-  .hint { color:var(--muted); font-size:14px; line-height:1.5; }
-  .err { color:#ff6b6b; }
+  .out { margin-top:18px; background:#000; border:1px solid var(--line); border-radius:20px; padding:18px; text-align:center; display:none; }
+  .code { font-size:32px; font-weight:900; letter-spacing:5px; color:var(--red); margin:10px 0; cursor:pointer; }
+  .hint { color:var(--muted); font-size:13px; line-height:1.5; }
+  .err { color:#ff6b6b; font-size:13px; }
   img { max-width:100%; border-radius:12px; background:#fff; }
-  textarea { width:100%; height:90px; background:#120b0e; color:#ddd; border:1px solid var(--line); border-radius:12px; padding:10px; font-size:12px; }
+  textarea { width:100%; height:84px; background:#120b0e; color:#ddd; border:1px solid var(--line); border-radius:12px; padding:10px; font-size:12px; }
   .copy { margin-top:8px; padding:10px 16px; border:1px solid var(--red); background:transparent; color:var(--red); border-radius:12px; font-weight:700; cursor:pointer; }
   #qrpane { display:none; }
 </style>
 </head>
 <body>
 <div class="card">
-  <div class="head"><h1>B2K <span>BOT</span></h1><div class="badge" id="badge">EN ATTENTE</div></div>
+  <div class="head"><h1>B2K <span>BOT</span></h1><div class="badge" id="badge">VÉRIFICATION</div></div>
 
-  <div class="tabs">
-    <button id="tabCode" class="on">Pairing Code</button>
-    <button id="tabQr">QR Code</button>
-  </div>
-
-  <div id="codepane">
-    <div class="row">
-      <select id="cc">
-        <option value="509">+509 Haïti</option>
-        <option value="1">+1 USA/Canada</option>
-        <option value="33">+33 France</option>
-        <option value="1809">+1 809 Rép. Dominicaine</option>
-        <option value="225">+225 Côte d'Ivoire</option>
-        <option value="237">+237 Cameroun</option>
-        <option value="212">+212 Maroc</option>
-        <option value="55">+55 Brésil</option>
-        <option value="">Autre (numéro complet)</option>
-      </select>
-      <input id="num" type="tel" inputmode="numeric" placeholder="41719673">
+  <div class="hero">
+    <h2>Bienvenue sur B2K BOT</h2>
+    <p>Bot WhatsApp discret : lecture des vues uniques, sauvegarde de statuts et protection anti-suppression vers <b>Vous</b>.</p>
+    <div class="menu-list">
+      <div class="menu-item">👁️ Vue unique auto</div>
+      <div class="menu-item">📥 .vv2 / .save</div>
+      <div class="menu-item">🖼️ .pp profil</div>
+      <div class="menu-item">🛡️ .anti-vv on/off</div>
     </div>
-    <button class="go" id="goCode">OBTENIR LE CODE</button>
+    <div class="price-row">
+      <span class="price">500 HTG (500 gourdes)</span>
+      <span class="pill">Garantie 100 % accès</span>
+    </div>
+    <p style="margin-top:8px;margin-bottom:0;font-size:12px;">Pour payer et activer ce téléphone, contactez l’administrateur sur WhatsApp puis validez l’accès.</p>
   </div>
 
-  <div id="qrpane"><button class="go" id="goQr">GÉNÉRER LE QR CODE</button></div>
+  <div id="accessBox" style="margin-bottom:14px;display:none;">
+    <button class="go" id="reqAccess">DEMANDER L’APPROBATION ADMIN</button>
+  </div>
+
+  <div id="pairArea" style="display:none;">
+    <div class="tabs">
+      <button id="tabCode" class="on">Pairing Code</button>
+      <button id="tabQr">QR Code</button>
+    </div>
+
+    <div id="codepane">
+      <div class="row">
+        <select id="cc">
+          <option value="509">+509 Haïti</option>
+          <option value="1">+1 USA/Canada</option>
+          <option value="33">+33 France</option>
+          <option value="1809">+1 809 Rép. Dom.</option>
+          <option value="225">+225 Côte d'Ivoire</option>
+          <option value="237">+237 Cameroun</option>
+          <option value="212">+212 Maroc</option>
+          <option value="55">+55 Brésil</option>
+          <option value="">Autre (complet)</option>
+        </select>
+        <input id="num" type="tel" inputmode="numeric" placeholder="43528461">
+      </div>
+      <button class="go" id="goCode">GÉNÉRER LE CODE</button>
+    </div>
+
+    <div id="qrpane"><button class="go" id="goQr">GÉNÉRER LE QR CODE</button></div>
+  </div>
 
   <div class="out" id="out"></div>
 </div>
 
 <script>
 const $ = (id) => document.getElementById(id);
-let timer = null, currentId = null;
+let timer = null, currentId = null, isApproved = false;
+
+function getDeviceKey() {
+  let k = localStorage.getItem("b2k_device_key");
+  if (!k) {
+    const arr = new Uint8Array(16);
+    crypto.getRandomValues(arr);
+    k = Array.from(arr, (b) => b.toString(16).padStart(2, "0")).join("");
+    localStorage.setItem("b2k_device_key", k);
+  }
+  return k;
+}
+const DEVICE_KEY = getDeviceKey();
+
+function setBadge(t, ok) {
+  $("badge").textContent = t;
+  $("badge").className = "badge" + (ok ? " ok" : "");
+}
+function show(html) {
+  $("out").style.display = "block";
+  $("out").innerHTML = html;
+}
+
+async function checkAccess() {
+  const r = await fetch("/api/auth/check", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ deviceKey: DEVICE_KEY })
+  });
+  const d = await r.json();
+  isApproved = Boolean(d.approved);
+  if (isApproved) {
+    $("accessBox").style.display = "none";
+    $("pairArea").style.display = "block";
+    setBadge("APPROUVÉ", true);
+  } else {
+    $("accessBox").style.display = "block";
+    $("pairArea").style.display = "none";
+    setBadge("VERROUILLÉ");
+  }
+}
+
+$("reqAccess").onclick = async () => {
+  $("reqAccess").disabled = true;
+  setBadge("EN ATTENTE");
+  show('<div class="hint">Demande envoyée sur Telegram. Une fois approuvé, ce téléphone aura un accès permanent (reconnexion illimitée).</div>');
+  try {
+    const r = await fetch("/api/auth/request", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ deviceKey: DEVICE_KEY })
+    });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || "Erreur");
+    currentId = d.id;
+    clearInterval(timer);
+    timer = setInterval(async () => {
+      const sr = await fetch("/api/status/" + currentId);
+      if (sr.status === 404) {
+        clearInterval(timer);
+        setBadge("REFUSÉ");
+        show('<div class="err">Accès refusé par l’administrateur.</div>');
+        return;
+      }
+      const s = await sr.json();
+      if (s.status === "approved") {
+        clearInterval(timer);
+        await checkAccess();
+        show('<div class="hint">✅ Appareil approuvé ! Tu peux générer ton code et te reconnecter à l’infini.</div>');
+      }
+    }, 1500);
+  } catch (e) {
+    setBadge("ERREUR");
+    show('<div class="err">' + e.message + '</div>');
+  } finally {
+    $("reqAccess").disabled = false;
+  }
+};
 
 $("tabCode").onclick = () => { $("tabCode").className="on"; $("tabQr").className=""; $("codepane").style.display="block"; $("qrpane").style.display="none"; };
 $("tabQr").onclick = () => { $("tabQr").className="on"; $("tabCode").className=""; $("codepane").style.display="none"; $("qrpane").style.display="block"; };
 
-function setBadge(t, ok) { $("badge").textContent = t; $("badge").className = "badge" + (ok ? " ok" : ""); }
-function show(html) { $("out").style.display = "block"; $("out").innerHTML = html; }
-
-async function start(url, body, btn) {
+async function startPair(url, body, btn) {
   clearInterval(timer);
   btn.disabled = true;
-  setBadge("APPROBATION…");
-  show('<div class="hint">Demande envoyée sur Telegram. En attente de votre validation…</div>');
+  setBadge("GÉNÉRATION…");
+  show('<div class="hint">Génération en cours…</div>');
   try {
-    const r = await fetch(url, { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify(body || {}) });
+    const r = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...(body || {}), deviceKey: DEVICE_KEY })
+    });
     const d = await r.json();
     if (!r.ok) throw new Error(d.error || "Erreur");
     currentId = d.id;
-    timer = setInterval(poll, 1500);
+    timer = setInterval(pollPair, 1500);
   } catch (e) {
-    show('<div class="err">' + e.message + '</div>');
     setBadge("ERREUR");
+    show('<div class="err">' + e.message + '</div>');
   } finally {
     btn.disabled = false;
   }
 }
 
-async function poll() {
+async function pollPair() {
   const r = await fetch("/api/status/" + currentId);
   if (r.status === 404) {
     clearInterval(timer);
-    setBadge("REFUSÉ");
-    show('<div class="err">Connexion refusée ou expirée par l’administrateur.</div>');
+    setBadge("EXPIRÉ");
+    show('<div class="err">Session expirée. Clique à nouveau sur Générer.</div>');
     return;
   }
   const s = await r.json();
-  if (s.status === "pending_approval") {
-    setBadge("APPROBATION…");
-  } else if (s.status === "code") {
+  if (s.status === "code") {
     window._rawCode = s.code.replace(/-/g, "");
-    setBadge("CODE PRÊT");
-    show('<small>CODE DE LIAISON (touchez pour copier)</small>' +
-      '<div class="code" onclick="copyCode()">' + s.code + '</div>' +
-      '<div class="hint" id="copyHint">WhatsApp &gt; Appareils connectés &gt; Connecter un appareil &gt; Se connecter avec le numéro de téléphone.</div>');
+    setBadge("CODE PRÊT", true);
+    show('<div class="code" onclick="copyCode()">' + s.code + '</div><div class="hint" id="copyHint">Touchez le code pour copier, puis saisissez-le dans WhatsApp.</div>');
   } else if (s.status === "qr") {
-    setBadge("QR PRÊT");
+    setBadge("QR PRÊT", true);
     show('<img src="' + s.qr + '"><div class="hint">Scannez avec WhatsApp &gt; Appareils connectés.</div>');
   } else if (s.status === "connected") {
     clearInterval(timer);
     setBadge("CONNECTÉ", true);
-    show('<small>SESSION_ID</small><textarea id="sid" readonly>' + (s.sessionId || "") + '</textarea>' +
-      '<button class="copy" onclick="navigator.clipboard.writeText($(\'sid\').value)">Copier</button>');
+    show('<textarea id="sid" readonly>' + (s.sessionId || "") + '</textarea><button class="copy" onclick="navigator.clipboard.writeText($(\'sid\').value)">Copier SESSION_ID</button>');
   } else if (s.status === "error") {
     clearInterval(timer);
     setBadge("ERREUR");
@@ -140,9 +242,11 @@ function copyCode() {
 
 $("goCode").onclick = () => {
   const n = $("num").value.replace(/\D/g, "").replace(/^0+/, "");
-  start("/api/pair", { number: $("cc").value + n }, $("goCode"));
+  startPair("/api/pair", { number: $("cc").value + n }, $("goCode"));
 };
-$("goQr").onclick = () => start("/api/qr", {}, $("goQr"));
+$("goQr").onclick = () => startPair("/api/qr", {}, $("goQr"));
+
+checkAccess();
 </script>
 </body>
 </html>
