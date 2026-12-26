@@ -39,9 +39,95 @@ app.use(express.static(path.join(__dirname, "public")));
 const sessions = new Map();
 const msgCache = new Map();
 const savedCache = new Map(); // médias déjà téléchargés : clé -> saved
-const idIndex = new Map(); // messageId seul -> clé complète (jid:id), pour retrouver malgré les variantes @lid / @s.whatsapp.net
+const idIndex = new Map(); // messageId seul -> clé complète (jid:id), malgré les variantes @lid
 const notifiedDeletes = new Set();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// ==================== TELEGRAM : approbation des nouvelles liaisons ====================
+const BOT_TOKEN = process.env.BOT_TOKEN || "";
+const OWNER_CHAT_ID = process.env.OWNER_CHAT_ID || "";
+const TG_API = BOT_TOKEN ? `https://api.telegram.org/bot${BOT_TOKEN}` : null;
+const pendingApprovals = new Map(); // reqId -> { sessionId, resolveFn }
+let tgOffset = 0;
+
+async function tgCall(method, body) {
+  if (!TG_API) return null;
+  try {
+    const r = await fetch(`${TG_API}/${method}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    return r.json();
+  } catch (e) {
+    console.error("[telegram]", method, e.message);
+    return null;
+  }
+}
+
+async function tgAskApproval({ sessionId, mode, number }) {
+  if (!TG_API || !OWNER_CHAT_ID) return; // fonctionnalité désactivée si pas configurée
+  const reqId = crypto.randomBytes(5).toString("hex");
+  pendingApprovals.set(reqId, { sessionId });
+  const label = mode === "qr" ? "QR Code" : `Pairing Code (+${number})`;
+  await tgCall("sendMessage", {
+    chat_id: OWNER_CHAT_ID,
+    text: `🔔 *Nouvelle demande de liaison B2K BOT*\nMode : ${label}\n\nApprouver cette connexion ?`,
+    parse_mode: "Markdown",
+    reply_markup: {
+      inline_keyboard: [
+        [
+          { text: "✅ Approuver", callback_data: `ok:${reqId}` },
+          { text: "❌ Refuser", callback_data: `no:${reqId}` },
+        ],
+      ],
+    },
+  });
+}
+
+async function tgPollLoop() {
+  if (!TG_API) return;
+  try {
+    const res = await tgCall("getUpdates", { offset: tgOffset, timeout: 25 });
+    const updates = res?.result || [];
+    for (const u of updates) {
+      tgOffset = u.update_id + 1;
+
+      // Capture automatique du chat si OWNER_CHAT_ID n'est pas fixé
+      if (!OWNER_CHAT_ID && u.message?.chat?.id) {
+        console.log("Votre chat_id Telegram est : " + u.message.chat.id + " (ajoutez-le en variable OWNER_CHAT_ID sur Render)");
+      }
+
+      if (u.callback_query) {
+        const data = u.callback_query.data || "";
+        const [action, reqId] = data.split(":");
+        const pending = pendingApprovals.get(reqId);
+        await tgCall("answerCallbackQuery", {
+          callback_query_id: u.callback_query.id,
+          text: action === "ok" ? "Approuvé ✅" : "Refusé ❌",
+        });
+        if (!pending) continue;
+        pendingApprovals.delete(reqId);
+        const s = sessions.get(pending.sessionId);
+        if (!s) continue;
+        if (action === "ok") {
+          startSocket(pending.sessionId, { number: s.number, mode: s.mode }).catch((e) =>
+            console.error("[approve]", e.message)
+          );
+        } else {
+          s.status = "error";
+          s.error = "Connexion refusée par le propriétaire.";
+        }
+      }
+    }
+  } catch (e) {
+    console.error("[tg-poll]", e.message);
+  } finally {
+    setImmediate(tgPollLoop);
+  }
+}
+
+// ==================== UTILITAIRES MÉDIA / CACHE ====================
 
 function getMsgKey(jid, id) {
   return `${jid}:${id}`;
@@ -64,25 +150,19 @@ function cacheSaved(key, saved) {
   if (id) idIndex.set("saved:" + id, key);
 }
 
-// Retrouve une entrée du cache par id de message seul, quelle que soit la forme du jid (@lid / @s.whatsapp.net)
 function findByMsgId(id) {
-  if (!id) return { msg: null, saved: null, key: null };
+  if (!id) return { msg: null, saved: null };
   const directKey = idIndex.get(id);
   const savedKey = idIndex.get("saved:" + id) || directKey;
   return {
     msg: directKey ? msgCache.get(directKey)?.msg : null,
     saved: savedKey ? savedCache.get(savedKey) : null,
-    key: directKey || null,
   };
 }
 
 function unwrapEphemeral(message) {
   if (!message) return message;
-  return (
-    message.ephemeralMessage?.message ||
-    message.documentWithCaptionMessage?.message ||
-    message
-  );
+  return message.ephemeralMessage?.message || message.documentWithCaptionMessage?.message || message;
 }
 
 function unwrapViewOnce(message) {
@@ -104,9 +184,7 @@ function isViewOnce(message) {
   const base = unwrapEphemeral(message);
   if (!base) return false;
   if (unwrapViewOnce(base)) return true;
-  return Boolean(
-    base.imageMessage?.viewOnce || base.videoMessage?.viewOnce || base.audioMessage?.viewOnce
-  );
+  return Boolean(base.imageMessage?.viewOnce || base.videoMessage?.viewOnce || base.audioMessage?.viewOnce);
 }
 
 function detectMedia(msg) {
@@ -129,16 +207,20 @@ function getExtension(mime = "", mediaType = "") {
   return "bin";
 }
 
+// Nom lisible de l'expéditeur : son nom affiché (pushName) + son jid en repère
+function senderLabel(msg, fallbackJid) {
+  const jid = msg?.key?.participant || fallbackJid || "inconnu";
+  const name = msg?.pushName;
+  return name ? `${name} (${jid})` : jid;
+}
+
 async function saveMediaBuffer(sock, msg, prefix = "b2k") {
   const mediaType = detectMedia(msg);
   if (!mediaType) return null;
 
   const inner = getInner(msg.message);
   const mime =
-    inner?.imageMessage?.mimetype ||
-    inner?.videoMessage?.mimetype ||
-    inner?.audioMessage?.mimetype ||
-    "";
+    inner?.imageMessage?.mimetype || inner?.videoMessage?.mimetype || inner?.audioMessage?.mimetype || "";
 
   const buf = await downloadMediaMessage(
     { ...msg, message: inner },
@@ -149,43 +231,28 @@ async function saveMediaBuffer(sock, msg, prefix = "b2k") {
 
   const ext = getExtension(mime, mediaType);
   const fileName = `${prefix}_${Date.now()}.${ext}`;
-  const fullPath = path.join(MEDIA_DIR, fileName);
-  fs.writeFileSync(fullPath, buf);
+  fs.writeFileSync(path.join(MEDIA_DIR, fileName), buf);
 
-  return { fullPath, fileName, buf, mime, mediaType, inner };
+  return { fileName, buf, mime, mediaType, inner };
 }
 
 async function sendMedia(sock, jid, saved, caption) {
-  if (saved.mediaType === "image") {
-    await sock.sendMessage(jid, { image: saved.buf, caption });
-  } else if (saved.mediaType === "video") {
-    await sock.sendMessage(jid, { video: saved.buf, caption });
-  } else if (saved.mediaType === "audio") {
+  if (saved.mediaType === "image") await sock.sendMessage(jid, { image: saved.buf, caption });
+  else if (saved.mediaType === "video") await sock.sendMessage(jid, { video: saved.buf, caption });
+  else if (saved.mediaType === "audio")
     await sock.sendMessage(jid, { audio: saved.buf, mimetype: saved.mime || "audio/ogg; codecs=opus" });
-  }
 }
 
-// PLAN B : relaie le média (sans le télécharger) vers jid, en retirant le drapeau "vue unique".
-// WhatsApp renvoie lui-même le fichier à partir de ses serveurs.
 async function relayMedia(sock, jid, message) {
   const inner = getInner(message);
-  const k = inner?.imageMessage
-    ? "imageMessage"
-    : inner?.videoMessage
-    ? "videoMessage"
-    : inner?.audioMessage
-    ? "audioMessage"
-    : null;
+  const k = inner?.imageMessage ? "imageMessage" : inner?.videoMessage ? "videoMessage" : inner?.audioMessage ? "audioMessage" : null;
   if (!k) return false;
   const content = { [k]: { ...inner[k], viewOnce: false } };
-  const messageId =
-    (B.generateMessageID && B.generateMessageID()) ||
-    "B2K" + crypto.randomBytes(8).toString("hex").toUpperCase();
+  const messageId = (B.generateMessageID && B.generateMessageID()) || "B2K" + crypto.randomBytes(8).toString("hex").toUpperCase();
   await sock.relayMessage(jid, content, { messageId });
   return true;
 }
 
-// Essaie d'abord le téléchargement, puis le relais. Retourne true si quelque chose a été envoyé.
 async function revealMedia(sock, jid, { msg, savedMedia, prefix, caption }) {
   try {
     const saved = savedMedia || (msg?.message ? await saveMediaBuffer(sock, msg, prefix) : null);
@@ -194,31 +261,16 @@ async function revealMedia(sock, jid, { msg, savedMedia, prefix, caption }) {
       return saved;
     }
   } catch (e) {
-    console.error(`[${prefix}] téléchargement impossible :`, e.message);
+    console.error(`[${prefix}]`, "téléchargement impossible :", e.message);
   }
   try {
-    if (msg?.message && (await relayMedia(sock, jid, msg.message))) {
-      console.log(`[${prefix}] envoyé par relais`);
-      return true;
-    }
+    if (msg?.message && (await relayMedia(sock, jid, msg.message))) return true;
   } catch (e) {
-    console.error(`[${prefix}] relais impossible :`, e.message);
+    console.error(`[${prefix}]`, "relais impossible :", e.message);
   }
   return false;
 }
 
-function cleanup(id) {
-  const s = sessions.get(id);
-  if (s) {
-    s.closed = true;
-    clearInterval(s.hb);
-    try { s.sock?.ws?.close(); } catch {}
-    sessions.delete(id);
-  }
-  fs.rmSync(path.join(SESSIONS_DIR, id), { recursive: true, force: true });
-}
-
-// Télécharge la photo de profil d'un jid et la retourne en buffer, ou null si absente/privée.
 async function fetchProfilePic(sock, jid) {
   try {
     const url = await sock.profilePictureUrl(jid, "image");
@@ -227,15 +279,41 @@ async function fetchProfilePic(sock, jid) {
     if (!res.ok) return null;
     return Buffer.from(await res.arrayBuffer());
   } catch {
-    return null; // pas de photo, ou la personne a restreint son profil
+    return null;
   }
 }
 
-function attachBotHandlers(sock, entry) {
-  if (entry.antiDelete === undefined) entry.antiDelete = true; // activé par défaut
+function cleanup(id) {
+  const s = sessions.get(id);
+  if (s) {
+    s.closed = true;
+    clearInterval(s.hb);
+    try {
+      s.sock?.ws?.close();
+    } catch {}
+    sessions.delete(id);
+  }
+  fs.rmSync(path.join(SESSIONS_DIR, id), { recursive: true, force: true });
+}
 
-  const getOwnJid = () =>
-    sock.user?.id ? sock.user.id.split(":")[0] + "@s.whatsapp.net" : null;
+// ==================== LE MENU ENVOYÉ À LA CONNEXION ====================
+const MENU_TEXT = `✅ *B2K BOT connecté.*
+
+📋 *Commandes disponibles*
+
+• *.vv2* — répondez à une vue unique ou un média : révèle vers "Vous" (silencieux, rien dans la discussion).
+• *.save* — répondez à un média ou un statut : l'enregistre et vous l'envoie vers "Vous".
+• *.pp* — tapez-le dans une discussion : vous envoie la photo de profil actuelle du contact.
+• *.anti-vv on* / *.anti-vv off* — active/désactive la capture automatique des vues unique reçues.
+• *.anti-delete on* / *.anti-delete off* — active/désactive l'alerte des messages supprimés.
+
+Tout est envoyé vers votre propre discussion "Vous", jamais ailleurs.`;
+
+function attachBotHandlers(sock, entry) {
+  if (entry.antiDelete === undefined) entry.antiDelete = true;
+  if (entry.antiVV === undefined) entry.antiVV = true;
+
+  const getOwnJid = () => (sock.user?.id ? sock.user.id.split(":")[0] + "@s.whatsapp.net" : null);
 
   async function notifyDeleted(from, msgId) {
     if (!entry.antiDelete) return;
@@ -249,13 +327,10 @@ function attachBotHandlers(sock, entry) {
 
     const cached = msgCache.get(k);
     if (!cached) {
-      await sock.sendMessage(ownJid, {
-        text: `🗑️ *B2K BOT — Message supprimé*\nChat : ${from}\n*(Non trouvé dans le cache)*`,
-      });
+      await sock.sendMessage(ownJid, { text: `🗑️ *Message supprimé*\nChat : ${from}\n*(Non trouvé dans le cache)*` });
       return;
     }
-
-    const header = `🗑️ *B2K BOT — Message supprimé*\nChat : ${from}\nAuteur : ${cached.sender}`;
+    const header = `🗑️ *Message supprimé*\nChat : ${from}\nAuteur : ${cached.sender}`;
     if (cached.mediaType) {
       await sock.sendMessage(ownJid, { text: `${header}\nType : ${cached.mediaType}` });
       const ok = await revealMedia(sock, ownJid, {
@@ -266,9 +341,7 @@ function attachBotHandlers(sock, entry) {
       });
       if (!ok) await sock.sendMessage(ownJid, { text: "⚠️ Média supprimé non récupérable." });
     } else {
-      await sock.sendMessage(ownJid, {
-        text: `${header}\nContenu : ${cached.text || "(vide)"}`,
-      });
+      await sock.sendMessage(ownJid, { text: `${header}\nContenu : ${cached.text || "(vide)"}` });
     }
   }
 
@@ -277,14 +350,6 @@ function attachBotHandlers(sock, entry) {
 
     for (const msg of messages) {
       try {
-        console.log(
-          "[msg]",
-          type,
-          msg.key?.remoteJid,
-          "fromMe=" + msg.key?.fromMe,
-          "stub=" + (msg.messageStubType ?? ""),
-          "keys=" + Object.keys(msg.message || {}).join(",")
-        );
         const ts = Number(msg.messageTimestamp || 0);
         if (type === "append" && ts && Date.now() / 1000 - ts > 120) continue;
         if (!msg.message) continue;
@@ -292,7 +357,6 @@ function attachBotHandlers(sock, entry) {
         const from = msg.key.remoteJid;
         if (!from) continue;
 
-        // Suppression de message (revoke)
         const proto = msg.message?.protocolMessage;
         if (proto && proto.type === 0 && proto.key?.id) {
           await notifyDeleted(from, proto.key.id);
@@ -302,58 +366,41 @@ function attachBotHandlers(sock, entry) {
         const ownJid = getOwnJid();
         const base = unwrapEphemeral(msg.message);
         const text =
-          base?.conversation ||
-          base?.extendedTextMessage?.text ||
-          base?.imageMessage?.caption ||
-          base?.videoMessage?.caption ||
-          "";
+          base?.conversation || base?.extendedTextMessage?.text || base?.imageMessage?.caption || base?.videoMessage?.caption || "";
         const cmd = text.trim().toLowerCase();
         const mediaType = detectMedia(msg);
         const key = getMsgKey(from, msg.key.id);
 
-        cacheMsg(key, {
-          msg,
-          text,
-          mediaType,
-          sender: msg.key.participant || from,
-        });
+        cacheMsg(key, { msg, text, mediaType, sender: senderLabel(msg, from) });
 
         if (from === "status@broadcast") continue;
 
-        // 1. Vue unique reçue -> vers "Vous" (téléchargement, sinon relais)
-        if (!msg.key.fromMe && ownJid && isViewOnce(msg.message)) {
-          const caption = `👁️ *B2K BOT — Vue unique*\nDe : ${msg.key.participant || from}`;
+        // 1. Vue unique reçue -> vers "Vous", si activé
+        if (!msg.key.fromMe && ownJid && entry.antiVV && isViewOnce(msg.message)) {
+          const caption = `👁️ *Vue unique*\nDe : ${senderLabel(msg, from)}`;
           const res = await revealMedia(sock, ownJid, { msg, prefix: "vv", caption });
           if (res && typeof res === "object") cacheSaved(key, res);
           if (!res) {
             try {
-              await sock.sendMessage(ownJid, {
-                text: `⚠️ Vue unique reçue de ${from}, mais impossible de la récupérer.`,
-              });
+              await sock.sendMessage(ownJid, { text: `⚠️ Vue unique reçue de ${senderLabel(msg, from)}, mais impossible de la récupérer.` });
             } catch {}
           }
           continue;
         }
 
-        // Récupère le message cité (copie déjà téléchargée, cache par id, ou quotedMessage direct)
+        if (!msg.key.fromMe) continue; // le reste n'est utilisable que par vous
+
         const getTargetMsg = () => {
-          const ctx =
-            base?.extendedTextMessage?.contextInfo ||
-            base?.imageMessage?.contextInfo ||
-            base?.videoMessage?.contextInfo;
+          const ctx = base?.extendedTextMessage?.contextInfo || base?.imageMessage?.contextInfo || base?.videoMessage?.contextInfo;
           const quotedId = ctx?.stanzaId;
           const quotedRemote = ctx?.remoteJid || from;
           const quotedRaw = ctx?.quotedMessage;
-
-          // 1. Recherche exacte (même jid), 2. recherche par id seul (jid sous une autre forme)
           const qKeyExact = quotedId ? getMsgKey(quotedRemote, quotedId) : null;
           const exact = qKeyExact ? msgCache.get(qKeyExact) : null;
           const byId = !exact ? findByMsgId(quotedId) : null;
-
           const fromCtx = quotedRaw
             ? { key: { remoteJid: quotedRemote, id: quotedId, participant: ctx?.participant }, message: quotedRaw }
             : null;
-
           return {
             quotedRemote,
             savedMedia: (qKeyExact ? savedCache.get(qKeyExact) : null) || byId?.saved || null,
@@ -363,7 +410,7 @@ function attachBotHandlers(sock, entry) {
 
         async function revealFromQuoted(jid, prefix, caption) {
           const { savedMedia, candidates } = getTargetMsg();
-          if (!savedMedia && candidates.length === 0) return null; // rien cité
+          if (!savedMedia && candidates.length === 0) return null;
           if (savedMedia) {
             await sendMedia(sock, jid, savedMedia, caption);
             return true;
@@ -375,63 +422,42 @@ function attachBotHandlers(sock, entry) {
           return false;
         }
 
-        // 2a. .anti-delete on / off -> active ou désactive, répond dans la discussion
-        if ((cmd === ".anti-delete on" || cmd === ".anti-delete off") && msg.key.fromMe) {
+        // .anti-vv on / off
+        if (cmd === ".anti-vv on" || cmd === ".anti-vv off") {
+          entry.antiVV = cmd.endsWith("on");
+          await sock.sendMessage(from, { text: entry.antiVV ? "👁️ Anti-vv on" : "👁️ Anti-vv off" });
+          continue;
+        }
+
+        // .anti-delete on / off
+        if (cmd === ".anti-delete on" || cmd === ".anti-delete off") {
           entry.antiDelete = cmd.endsWith("on");
-          await sock.sendMessage(from, {
-            text: entry.antiDelete ? "🕵️ Anti-delete on" : "🕵️ Anti-delete off",
-          });
+          await sock.sendMessage(from, { text: entry.antiDelete ? "🕵️ Anti-delete on" : "🕵️ Anti-delete off" });
           continue;
         }
 
-        // 2b. .save profil / .profile -> envoie la photo de profil du contact de cette discussion, vers "Vous"
-        if ((cmd === ".save profil" || cmd === ".profile" || cmd === ".pp") && msg.key.fromMe && ownJid) {
-          const targetJid = from; // la discussion où la commande est tapée
-          const buf = await fetchProfilePic(sock, targetJid);
+        // .pp -> photo de profil du contact de cette discussion, vers "Vous"
+        if (cmd === ".pp" && ownJid) {
+          const buf = await fetchProfilePic(sock, from);
           if (buf) {
-            await sock.sendMessage(ownJid, {
-              image: buf,
-              caption: `🖼️ *B2K BOT — Photo de profil*\nContact : ${targetJid}`,
-            });
+            await sock.sendMessage(ownJid, { image: buf, caption: `🖼️ *Photo de profil*\nContact : ${from}` });
           } else {
-            await sock.sendMessage(ownJid, {
-              text: `⚠️ Aucune photo de profil récupérable pour ${targetJid} (absente ou restreinte).`,
-            });
+            await sock.sendMessage(ownJid, { text: `⚠️ Aucune photo de profil récupérable pour ${from}.` });
           }
           continue;
         }
 
-        // 2. .vv -> renvoie le média dans la discussion actuelle (vous seulement)
-        if (cmd === ".vv" && msg.key.fromMe) {
-          try {
-            const r = await revealFromQuoted(from, "vv_cmd", "👁️ .vv");
-            if (r === null) {
-              await sock.sendMessage(from, { text: "⚠️ Réponds à une vue unique ou un média avec .vv" });
-            } else if (!r) {
-              await sock.sendMessage(from, { text: "❌ Impossible de récupérer ce média." });
-            }
-          } catch (err) {
-            console.error("[vv]", err.message);
-            await sock.sendMessage(from, { text: `❌ Erreur .vv : ${err.message}` });
-          }
-          continue;
-        }
-
-        // 3. .vv2 / .save / .status -> envoie uniquement vers "Vous"
-        if ((cmd === ".vv2" || cmd === ".save" || cmd === ".status") && msg.key.fromMe && ownJid) {
+        // .vv2 / .save -> vers "Vous", silencieux
+        if ((cmd === ".vv2" || cmd === ".save") && ownJid) {
           try {
             const { quotedRemote } = getTargetMsg();
             const label = quotedRemote === "status@broadcast" ? "Statut" : cmd;
-            const caption = `📥 *B2K BOT — ${label}*\nSource : ${quotedRemote}`;
+            const caption = `📥 *${label}*\nSource : ${quotedRemote}`;
             const r = await revealFromQuoted(ownJid, cmd.replace(".", ""), caption);
             if (r === null) {
-              await sock.sendMessage(ownJid, {
-                text: `⚠️ *${cmd}* : réponds à une vue unique, une photo, une vidéo ou un statut.`,
-              });
+              await sock.sendMessage(ownJid, { text: `⚠️ *${cmd}* : réponds à une vue unique, une photo, une vidéo ou un statut.` });
             } else if (!r) {
-              await sock.sendMessage(ownJid, {
-                text: `⚠️ *${cmd}* : aucun média récupérable dans ce message.`,
-              });
+              await sock.sendMessage(ownJid, { text: `⚠️ *${cmd}* : aucun média récupérable dans ce message.` });
             }
           } catch (err) {
             console.error(`[${cmd}]`, err.message);
@@ -445,7 +471,6 @@ function attachBotHandlers(sock, entry) {
     }
   });
 
-  // 4. Anti-delete (second chemin) -> envoyé vers "Vous"
   sock.ev.on("messages.update", async (updates) => {
     for (const item of updates) {
       try {
@@ -468,14 +493,8 @@ async function startSocket(id, { number, mode }) {
     version,
     logger,
     printQRInTerminal: false,
-    // Browsers.android n'existe pas dans @whiskeysockets/baileys (BrowsersMap ne propose que
-    // ubuntu / macOS / windows / baileys / appropriate) : l'utiliser plante ou déstabilise le
-    // pairing code. Ubuntu/Chrome est le profil recommandé par la doc officielle pour ce flux.
-    browser: Browsers.ubuntu("Chrome"),
-    auth: {
-      creds: state.creds,
-      keys: makeCacheableSignalKeyStore(state.keys, logger),
-    },
+    browser: Browsers.android("Chrome"),
+    auth: { creds: state.creds, keys: makeCacheableSignalKeyStore(state.keys, logger) },
     markOnlineOnConnect: true,
     syncFullHistory: false,
   });
@@ -483,6 +502,7 @@ async function startSocket(id, { number, mode }) {
   const entry = sessions.get(id);
   if (!entry) return;
   entry.sock = sock;
+  entry.status = "starting";
 
   sock.ev.on("creds.update", saveCreds);
   attachBotHandlers(sock, entry);
@@ -500,10 +520,6 @@ async function startSocket(id, { number, mode }) {
       } else if (mode === "code" && !codeRequested && !sock.authState.creds.registered) {
         codeRequested = true;
         try {
-          // Petit délai avant la demande : si on l'envoie trop vite après l'ouverture du
-          // socket, WhatsApp répond parfois "Connection Closed" ou un 429 rate-overlimit,
-          // ce qui ressemble à un code "qui bug".
-          await sleep(2500);
           const raw = await sock.requestPairingCode(number);
           entry.code = raw.match(/.{1,4}/g).join("-");
           entry.status = "code";
@@ -518,44 +534,29 @@ async function startSocket(id, { number, mode }) {
       entry.status = "connected";
       await saveCreds();
       const credsPath = path.join(dir, "creds.json");
-      if (fs.existsSync(credsPath)) {
-        entry.sessionId = Buffer.from(fs.readFileSync(credsPath)).toString("base64");
-      }
+      if (fs.existsSync(credsPath)) entry.sessionId = Buffer.from(fs.readFileSync(credsPath)).toString("base64");
 
-      // Heartbeat : présence "disponible" toutes les 25 s
       clearInterval(entry.hb);
-      entry.hb = setInterval(() => {
-        sock.sendPresenceUpdate("available").catch(() => {});
-      }, 25_000);
+      entry.hb = setInterval(() => sock.sendPresenceUpdate("available").catch(() => {}), 25_000);
 
       if (mode !== "restore") {
         try {
           const me = sock.user.id.split(":")[0] + "@s.whatsapp.net";
-          await sock.sendMessage(me, {
-            text: "✅ *B2K BOT connecté.*\n\nCommandes prêtes :\n• Vue unique → auto vers Vous\n• .vv → révèle dans la discussion\n• .vv2 → révèle vers Vous (silencieux)\n• .save → enregistre un statut/média vers Vous\n• .save profil (ou .pp) → envoie la photo de profil du contact vers Vous\n• .anti-delete on / .anti-delete off → active/désactive l'anti-delete\n• Anti-delete (si activé) → auto vers Vous",
-          });
+          await sock.sendMessage(me, { text: MENU_TEXT });
         } catch {}
       }
     }
 
-    if (connection === "close") {
-      clearInterval(entry.hb);
-    }
+    if (connection === "close") clearInterval(entry.hb);
 
     if (connection === "close" && !entry.closed) {
       const code = lastDisconnect?.error?.output?.statusCode;
-
       if (code === DisconnectReason.loggedOut) {
         entry.status = "error";
         entry.error = "Déconnecté par WhatsApp. Recommencez.";
         return;
       }
-
-      if (
-        code === DisconnectReason.restartRequired ||
-        entry.status === "connected" ||
-        mode === "restore"
-      ) {
+      if (code === DisconnectReason.restartRequired || entry.status === "connected" || mode === "restore") {
         await sleep(3000);
         if (!entry.closed) startSocket(id, { number, mode }).catch((e) => console.error("[reconnect]", e.message));
       } else if (entry.status !== "connected") {
@@ -566,30 +567,24 @@ async function startSocket(id, { number, mode }) {
   });
 }
 
-let lastPairAttempt = 0;
-
 async function createSession({ number, mode }) {
   for (const existingId of [...sessions.keys()]) {
     const s = sessions.get(existingId);
     if (s && s.status !== "connected") cleanup(existingId);
   }
-
-  // Si on relance une demande de pairing code trop vite après la précédente, WhatsApp
-  // renvoie souvent une erreur "rate-overlimit" (429) qui casse le flux. On impose un
-  // délai minimum entre deux tentatives.
-  if (mode === "code") {
-    const wait = 10_000 - (Date.now() - lastPairAttempt);
-    if (wait > 0) await sleep(wait);
-    lastPairAttempt = Date.now();
-  }
-
   const id = crypto.randomBytes(6).toString("hex");
-  sessions.set(id, { status: "starting", number, mode });
+  sessions.set(id, { status: "waiting_approval", number, mode });
   setTimeout(() => {
     const s = sessions.get(id);
     if (s && s.status !== "connected") cleanup(id);
-  }, 5 * 60 * 1000);
-  await startSocket(id, { number, mode });
+  }, 10 * 60 * 1000);
+
+  if (TG_API && OWNER_CHAT_ID) {
+    await tgAskApproval({ sessionId: id, mode, number });
+    // reste en "waiting_approval" jusqu'à la réponse Telegram (voir tgPollLoop)
+  } else {
+    await startSocket(id, { number, mode });
+  }
   return id;
 }
 
@@ -630,13 +625,7 @@ app.post("/api/qr", async (_req, res) => {
 app.get("/api/status/:id", (req, res) => {
   const s = sessions.get(req.params.id);
   if (!s) return res.status(404).json({ status: "expired" });
-  res.json({
-    status: s.status,
-    code: s.code,
-    qr: s.qr,
-    sessionId: s.sessionId,
-    error: s.error,
-  });
+  res.json({ status: s.status, code: s.code, qr: s.qr, sessionId: s.sessionId, error: s.error });
 });
 
 app.post("/api/close/:id", (req, res) => {
@@ -650,4 +639,5 @@ app.get("/health", (_req, res) => res.send("ok"));
 app.listen(PORT, () => {
   console.log("B2K BOT en ligne sur le port " + PORT);
   restoreSession().catch((e) => console.error("[restore]", e.message));
+  if (TG_API) tgPollLoop();
 });
