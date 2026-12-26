@@ -5,14 +5,23 @@ import crypto from "crypto";
 import { fileURLToPath } from "url";
 import pino from "pino";
 import QRCode from "qrcode";
-import makeWASocket, {
+import * as baileys from "@whiskeysockets/baileys";
+
+const B = {
+  ...(baileys.default && typeof baileys.default === "object" ? baileys.default : {}),
+  ...baileys,
+};
+const makeWASocket =
+  B.makeWASocket ||
+  (typeof baileys.default === "function" ? baileys.default : baileys.default?.default);
+const {
   useMultiFileAuthState,
   DisconnectReason,
   fetchLatestBaileysVersion,
   makeCacheableSignalKeyStore,
   downloadMediaMessage,
   Browsers,
-} from "@whiskeysockets/baileys";
+} = B;
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = process.env.PORT || 3000;
@@ -29,10 +38,25 @@ app.use(express.static(path.join(__dirname, "public")));
 
 const sessions = new Map();
 const msgCache = new Map();
+const notifiedDeletes = new Set();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function getMsgKey(jid, id) {
   return `${jid}:${id}`;
+}
+
+function cacheMsg(key, value) {
+  msgCache.set(key, value);
+  if (msgCache.size > 2000) msgCache.delete(msgCache.keys().next().value);
+}
+
+function unwrapEphemeral(message) {
+  if (!message) return message;
+  return (
+    message.ephemeralMessage?.message ||
+    message.documentWithCaptionMessage?.message ||
+    message
+  );
 }
 
 function unwrapViewOnce(message) {
@@ -45,13 +69,29 @@ function unwrapViewOnce(message) {
   );
 }
 
+// Retourne le contenu "interne" d'un message, vue unique ou non
+function getInner(message) {
+  const base = unwrapEphemeral(message);
+  return unwrapViewOnce(base) || base;
+}
+
+// Vrai si le message est une vue unique (ancien format avec enveloppe OU nouveau format avec drapeau)
+function isViewOnce(message) {
+  const base = unwrapEphemeral(message);
+  if (!base) return false;
+  if (unwrapViewOnce(base)) return true;
+  return Boolean(
+    base.imageMessage?.viewOnce || base.videoMessage?.viewOnce || base.audioMessage?.viewOnce
+  );
+}
+
 function detectMedia(msg) {
   const raw = msg?.message;
   if (!raw) return null;
-  const inner = unwrapViewOnce(raw) || raw;
-  if (inner.imageMessage) return "image";
-  if (inner.videoMessage) return "video";
-  if (inner.audioMessage) return "audio";
+  const inner = getInner(raw);
+  if (inner?.imageMessage) return "image";
+  if (inner?.videoMessage) return "video";
+  if (inner?.audioMessage) return "audio";
   return null;
 }
 
@@ -69,7 +109,7 @@ async function saveMediaBuffer(msg, prefix = "b2k") {
   const mediaType = detectMedia(msg);
   if (!mediaType) return null;
 
-  const inner = unwrapViewOnce(msg.message) || msg.message;
+  const inner = getInner(msg.message);
   const mime =
     inner?.imageMessage?.mimetype ||
     inner?.videoMessage?.mimetype ||
@@ -91,6 +131,16 @@ async function saveMediaBuffer(msg, prefix = "b2k") {
   return { fullPath, fileName, buf, mime, mediaType, inner };
 }
 
+async function sendMedia(sock, jid, saved, caption) {
+  if (saved.mediaType === "image") {
+    await sock.sendMessage(jid, { image: saved.buf, caption });
+  } else if (saved.mediaType === "video") {
+    await sock.sendMessage(jid, { video: saved.buf, caption });
+  } else if (saved.mediaType === "audio") {
+    await sock.sendMessage(jid, { audio: saved.buf, mimetype: saved.mime || "audio/ogg; codecs=opus" });
+  }
+}
+
 function cleanup(id) {
   const s = sessions.get(id);
   if (s) {
@@ -105,193 +155,174 @@ function attachBotHandlers(sock) {
   const getOwnJid = () =>
     sock.user?.id ? sock.user.id.split(":")[0] + "@s.whatsapp.net" : null;
 
+  async function notifyDeleted(from, msgId) {
+    const ownJid = getOwnJid();
+    if (!ownJid || !from || !msgId || from === "status@broadcast") return;
+
+    const k = getMsgKey(from, msgId);
+    if (notifiedDeletes.has(k)) return;
+    notifiedDeletes.add(k);
+    if (notifiedDeletes.size > 2000) notifiedDeletes.delete(notifiedDeletes.values().next().value);
+
+    const cached = msgCache.get(k);
+    if (!cached) {
+      await sock.sendMessage(ownJid, {
+        text: `🗑️ *B2K BOT — Message supprimé*\nChat : ${from}\n*(Non trouvé dans le cache)*`,
+      });
+      return;
+    }
+
+    const header = `🗑️ *B2K BOT — Message supprimé*\nChat : ${from}\nAuteur : ${cached.sender}`;
+    if (cached.mediaType) {
+      try {
+        const saved = await saveMediaBuffer(cached.msg, "deleted");
+        await sock.sendMessage(ownJid, { text: `${header}\nType : ${cached.mediaType}` });
+        if (saved) await sendMedia(sock, ownJid, saved, "🗑️ Média supprimé");
+      } catch (err) {
+        await sock.sendMessage(ownJid, { text: `${header}\n⚠️ Erreur média : ${err.message}` });
+      }
+    } else {
+      await sock.sendMessage(ownJid, {
+        text: `${header}\nContenu : ${cached.text || "(vide)"}`,
+      });
+    }
+  }
+
   sock.ev.on("messages.upsert", async ({ messages, type }) => {
     if (type !== "notify") return;
 
     for (const msg of messages) {
-      if (!msg.message) continue;
-      const from = msg.key.remoteJid;
-      if (!from) continue;
+      try {
+        if (!msg.message) continue;
+        const from = msg.key.remoteJid;
+        if (!from) continue;
 
-      const ownJid = getOwnJid();
-      const text =
-        msg.message?.conversation ||
-        msg.message?.extendedTextMessage?.text ||
-        msg.message?.imageMessage?.caption ||
-        msg.message?.videoMessage?.caption ||
-        "";
-      const cmd = text.trim().toLowerCase();
-      const mediaType = detectMedia(msg);
-
-      // Cache pour anti-delete, .vv, .vv2 et statuts
-      msgCache.set(getMsgKey(from, msg.key.id), {
-        msg,
-        text,
-        mediaType,
-        sender: msg.key.participant || from,
-      });
-
-      // Ignore le reste des traitements auto pour les statuts bruts
-      if (from === "status@broadcast") continue;
-
-      // 1. Vue unique reçue -> envoyé vers TOI-MÊME ("Vous")
-      const vvInner = unwrapViewOnce(msg.message);
-      if (vvInner && ownJid) {
-        try {
-          const saved = await saveMediaBuffer({ ...msg, message: vvInner }, "vv");
-          if (saved) {
-            const caption = `👁️ *B2K BOT — Vue unique*\nDe : ${msg.key.participant || from}\nFichier : ${saved.fileName}`;
-            if (saved.mediaType === "image") {
-              await sock.sendMessage(ownJid, { image: saved.buf, caption });
-            } else if (saved.mediaType === "video") {
-              await sock.sendMessage(ownJid, { video: saved.buf, caption });
-            } else if (saved.mediaType === "audio") {
-              await sock.sendMessage(ownJid, { audio: saved.buf, mimetype: saved.mime });
-            }
-          }
-        } catch (err) {
-          console.error("[vue-unique]", err.message);
+        // Suppression de message (revoke)
+        const proto = msg.message?.protocolMessage;
+        if (proto && proto.type === 0 && proto.key?.id) {
+          await notifyDeleted(from, proto.key.id);
+          continue;
         }
-        continue;
-      }
 
-      // Helper pour récupérer le message cité (cache ou quotedMessage direct)
-      const getTargetMsg = () => {
-        const ctx = msg.message?.extendedTextMessage?.contextInfo;
-        const quotedId = ctx?.stanzaId;
-        const quotedRemote = ctx?.remoteJid || from;
-        const quotedRaw = ctx?.quotedMessage;
-        const cached = quotedId
-          ? msgCache.get(getMsgKey(quotedRemote, quotedId))
-          : null;
-        return {
-          quotedRemote,
-          targetMsg:
-            cached?.msg ||
-            (quotedRaw
-              ? { key: { remoteJid: quotedRemote, id: quotedId }, message: quotedRaw }
-              : null),
+        const ownJid = getOwnJid();
+        const base = unwrapEphemeral(msg.message);
+        const text =
+          base?.conversation ||
+          base?.extendedTextMessage?.text ||
+          base?.imageMessage?.caption ||
+          base?.videoMessage?.caption ||
+          "";
+        const cmd = text.trim().toLowerCase();
+        const mediaType = detectMedia(msg);
+
+        // Cache pour anti-delete, .vv, .vv2 et statuts
+        cacheMsg(getMsgKey(from, msg.key.id), {
+          msg,
+          text,
+          mediaType,
+          sender: msg.key.participant || from,
+        });
+
+        if (from === "status@broadcast") continue;
+
+        // 1. Vue unique reçue -> envoyée vers TOI-MÊME ("Vous")
+        if (!msg.key.fromMe && ownJid && isViewOnce(msg.message)) {
+          try {
+            const saved = await saveMediaBuffer(msg, "vv");
+            if (saved) {
+              const caption = `👁️ *B2K BOT — Vue unique*\nDe : ${msg.key.participant || from}\nFichier : ${saved.fileName}`;
+              await sendMedia(sock, ownJid, saved, caption);
+            }
+          } catch (err) {
+            console.error("[vue-unique]", err.message);
+          }
+          continue;
+        }
+
+        // Récupère le message cité (cache ou quotedMessage direct)
+        const getTargetMsg = () => {
+          const ctx =
+            base?.extendedTextMessage?.contextInfo ||
+            base?.imageMessage?.contextInfo ||
+            base?.videoMessage?.contextInfo;
+          const quotedId = ctx?.stanzaId;
+          const quotedRemote = ctx?.remoteJid || from;
+          const quotedRaw = ctx?.quotedMessage;
+          const cached = quotedId ? msgCache.get(getMsgKey(quotedRemote, quotedId)) : null;
+          return {
+            quotedRemote,
+            targetMsg:
+              cached?.msg ||
+              (quotedRaw
+                ? { key: { remoteJid: quotedRemote, id: quotedId, participant: ctx?.participant }, message: quotedRaw }
+                : null),
+          };
         };
-      };
 
-      // 2. Commande .vv -> renvoie le média dans la discussion actuelle
-      if (cmd === ".vv") {
-        const { targetMsg } = getTargetMsg();
-        if (!targetMsg?.message) {
-          await sock.sendMessage(from, { text: "⚠️ Réponds à une vue unique ou un média avec .vv" });
-          continue;
-        }
-        try {
-          const saved = await saveMediaBuffer(targetMsg, "vv_cmd");
-          if (!saved) {
-            await sock.sendMessage(from, { text: "❌ Aucun média trouvé dans ce message." });
+        // 2. Commande .vv -> renvoie le média dans la discussion actuelle (vous seulement)
+        if (cmd === ".vv" && msg.key.fromMe) {
+          const { targetMsg } = getTargetMsg();
+          if (!targetMsg?.message) {
+            await sock.sendMessage(from, { text: "⚠️ Réponds à une vue unique ou un média avec .vv" });
             continue;
           }
-          if (saved.mediaType === "image") {
-            await sock.sendMessage(from, { image: saved.buf, caption: "👁️ .vv" });
-          } else if (saved.mediaType === "video") {
-            await sock.sendMessage(from, { video: saved.buf, caption: "👁️ .vv" });
-          } else if (saved.mediaType === "audio") {
-            await sock.sendMessage(from, { audio: saved.buf, mimetype: saved.mime });
-          }
-        } catch (err) {
-          console.error("[vv]", err.message);
-          await sock.sendMessage(from, { text: `❌ Erreur .vv : ${err.message}` });
-        }
-        continue;
-      }
-
-      // 3. Commande .vv2 ou .save -> silencieux, envoie uniquement vers "Vous"
-      if (cmd === ".vv2" || cmd === ".save" || cmd === ".status") {
-        if (!msg.key.fromMe || !ownJid) continue;
-        const { quotedRemote, targetMsg } = getTargetMsg();
-
-        if (!targetMsg?.message) {
-          await sock.sendMessage(ownJid, {
-            text: `⚠️ *${cmd}* : réponds à une vue unique, une photo, une vidéo ou un statut.`,
-          });
-          continue;
-        }
-
-        try {
-          const saved = await saveMediaBuffer(targetMsg, cmd.replace(".", ""));
-          if (saved) {
-            const label = quotedRemote === "status@broadcast" ? "Statut" : cmd;
-            const caption = `📥 *B2K BOT — ${label}*\nSource : ${quotedRemote}\nFichier : ${saved.fileName}`;
-            if (saved.mediaType === "image") {
-              await sock.sendMessage(ownJid, { image: saved.buf, caption });
-            } else if (saved.mediaType === "video") {
-              await sock.sendMessage(ownJid, { video: saved.buf, caption });
-            } else if (saved.mediaType === "audio") {
-              await sock.sendMessage(ownJid, { audio: saved.buf, mimetype: saved.mime });
+          try {
+            const saved = await saveMediaBuffer(targetMsg, "vv_cmd");
+            if (!saved) {
+              await sock.sendMessage(from, { text: "❌ Aucun média trouvé dans ce message." });
+              continue;
             }
-            continue;
+            await sendMedia(sock, from, saved, "👁️ .vv");
+          } catch (err) {
+            console.error("[vv]", err.message);
+            await sock.sendMessage(from, { text: `❌ Erreur .vv : ${err.message}` });
           }
-
-          // Fallback relais si téléchargement direct impossible
-          const inner = unwrapViewOnce(targetMsg.message) || targetMsg.message;
-          if (inner?.imageMessage || inner?.videoMessage || inner?.audioMessage) {
-            await sock.relayMessage(ownJid, inner, { messageId: targetMsg.key?.id });
-            continue;
-          }
-
-          await sock.sendMessage(ownJid, {
-            text: `⚠️ *${cmd}* : aucun média récupérable dans ce message.`,
-          });
-        } catch (err) {
-          console.error(`[${cmd}]`, err.message);
-          await sock.sendMessage(ownJid, { text: `❌ *${cmd}* erreur : ${err.message}` });
+          continue;
         }
-        continue;
+
+        // 3. Commandes .vv2 / .save / .status -> envoie uniquement vers "Vous"
+        if ((cmd === ".vv2" || cmd === ".save" || cmd === ".status") && msg.key.fromMe && ownJid) {
+          const { quotedRemote, targetMsg } = getTargetMsg();
+
+          if (!targetMsg?.message) {
+            await sock.sendMessage(ownJid, {
+              text: `⚠️ *${cmd}* : réponds à une vue unique, une photo, une vidéo ou un statut.`,
+            });
+            continue;
+          }
+
+          try {
+            const saved = await saveMediaBuffer(targetMsg, cmd.replace(".", ""));
+            if (saved) {
+              const label = quotedRemote === "status@broadcast" ? "Statut" : cmd;
+              const caption = `📥 *B2K BOT — ${label}*\nSource : ${quotedRemote}\nFichier : ${saved.fileName}`;
+              await sendMedia(sock, ownJid, saved, caption);
+              continue;
+            }
+            await sock.sendMessage(ownJid, {
+              text: `⚠️ *${cmd}* : aucun média récupérable dans ce message.`,
+            });
+          } catch (err) {
+            console.error(`[${cmd}]`, err.message);
+            await sock.sendMessage(ownJid, { text: `❌ *${cmd}* erreur : ${err.message}` });
+          }
+          continue;
+        }
+      } catch (err) {
+        console.error("[upsert]", err.message);
       }
     }
   });
 
-  // 4. Anti-delete -> envoyé vers "Vous"
+  // 4. Anti-delete (second chemin) -> envoyé vers "Vous"
   sock.ev.on("messages.update", async (updates) => {
-    const ownJid = getOwnJid();
-    if (!ownJid) return;
-
     for (const item of updates) {
-      const isDeleted =
-        item.update?.message === null ||
-        item.update?.stubType === 1 ||
-        Boolean(item.update?.messageStubType);
-      if (!isDeleted) continue;
-
-      const from = item.key?.remoteJid;
-      const msgId = item.key?.id;
-      if (!from || !msgId || from === "status@broadcast") continue;
-
-      const cached = msgCache.get(getMsgKey(from, msgId));
-      if (!cached) {
-        await sock.sendMessage(ownJid, {
-          text: `🗑️ *B2K BOT — Message supprimé*\nChat : ${from}\n*(Non trouvé dans le cache)*`,
-        });
-        continue;
-      }
-
-      const header = `🗑️ *B2K BOT — Message supprimé*\nChat : ${from}\nAuteur : ${cached.sender}`;
-      if (cached.mediaType) {
-        try {
-          const saved = await saveMediaBuffer(cached.msg, "deleted");
-          await sock.sendMessage(ownJid, { text: `${header}\nType : ${cached.mediaType}` });
-          if (saved) {
-            if (saved.mediaType === "image") {
-              await sock.sendMessage(ownJid, { image: saved.buf, caption: "🗑️ Média supprimé" });
-            } else if (saved.mediaType === "video") {
-              await sock.sendMessage(ownJid, { video: saved.buf, caption: "🗑️ Média supprimé" });
-            } else if (saved.mediaType === "audio") {
-              await sock.sendMessage(ownJid, { audio: saved.buf, mimetype: saved.mime });
-            }
-          }
-        } catch (err) {
-          await sock.sendMessage(ownJid, { text: `${header}\n⚠️ Erreur média : ${err.message}` });
-        }
-      } else {
-        await sock.sendMessage(ownJid, {
-          text: `${header}\nContenu : ${cached.text || "(vide)"}`,
-        });
+      try {
+        const isDeleted = item.update?.message === null || item.update?.messageStubType === 1;
+        if (!isDeleted) continue;
+        await notifyDeleted(item.key?.remoteJid, item.key?.id);
+      } catch (err) {
+        console.error("[anti-delete]", err.message);
       }
     }
   });
@@ -331,7 +362,7 @@ async function startSocket(id, { number, mode }) {
       if (mode === "qr") {
         entry.qr = await QRCode.toDataURL(qr, { margin: 1, width: 320 });
         entry.status = "qr";
-      } else if (!codeRequested && !sock.authState.creds.registered) {
+      } else if (mode === "code" && !codeRequested && !sock.authState.creds.registered) {
         codeRequested = true;
         try {
           const raw = await sock.requestPairingCode(number);
@@ -351,22 +382,33 @@ async function startSocket(id, { number, mode }) {
       if (fs.existsSync(credsPath)) {
         entry.sessionId = Buffer.from(fs.readFileSync(credsPath)).toString("base64");
       }
-      try {
-        const me = sock.user.id.split(":")[0] + "@s.whatsapp.net";
-        await sock.sendMessage(me, {
-          text: "✅ *B2K BOT connecté.*\n\nCommandes prêtes :\n• Vue unique → auto vers Vous\n• .vv → révèle dans la discussion\n• .vv2 → révèle vers Vous (silencieux)\n• .save → enregistre un statut/média vers Vous\n• Anti-delete → auto vers Vous",
-        });
-      } catch {}
+      if (mode !== "restore") {
+        try {
+          const me = sock.user.id.split(":")[0] + "@s.whatsapp.net";
+          await sock.sendMessage(me, {
+            text: "✅ *B2K BOT connecté.*\n\nCommandes prêtes :\n• Vue unique → auto vers Vous\n• .vv → révèle dans la discussion\n• .vv2 → révèle vers Vous (silencieux)\n• .save → enregistre un statut/média vers Vous\n• Anti-delete → auto vers Vous",
+          });
+        } catch {}
+      }
     }
 
     if (connection === "close" && !entry.closed) {
       const code = lastDisconnect?.error?.output?.statusCode;
-      if (code === DisconnectReason.restartRequired) {
-        await sleep(500);
-        startSocket(id, { number, mode }).catch(() => {});
-      } else if (code === DisconnectReason.loggedOut) {
+
+      if (code === DisconnectReason.loggedOut) {
         entry.status = "error";
         entry.error = "Déconnecté par WhatsApp. Recommencez.";
+        return;
+      }
+
+      // Reconnexion automatique : après la saisie du code, ou si une session déjà liée coupe
+      if (
+        code === DisconnectReason.restartRequired ||
+        entry.status === "connected" ||
+        mode === "restore"
+      ) {
+        await sleep(3000);
+        if (!entry.closed) startSocket(id, { number, mode }).catch((e) => console.error("[reconnect]", e.message));
       } else if (entry.status !== "connected") {
         entry.status = "error";
         entry.error = "Connexion fermée (" + (code ?? "inconnue") + "). Recommencez.";
@@ -376,7 +418,7 @@ async function startSocket(id, { number, mode }) {
 }
 
 async function createSession({ number, mode }) {
-  for (const existingId of sessions.keys()) {
+  for (const existingId of [...sessions.keys()]) {
     const s = sessions.get(existingId);
     if (s && s.status !== "connected") cleanup(existingId);
   }
@@ -388,6 +430,19 @@ async function createSession({ number, mode }) {
   }, 5 * 60 * 1000);
   await startSocket(id, { number, mode });
   return id;
+}
+
+// Restaure la session au démarrage à partir de la variable d'environnement SESSION_ID
+async function restoreSession() {
+  const b64 = process.env.SESSION_ID;
+  if (!b64) return;
+  const id = "main";
+  const dir = path.join(SESSIONS_DIR, id);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "creds.json"), Buffer.from(b64.trim(), "base64"));
+  sessions.set(id, { status: "connected", mode: "restore" });
+  await startSocket(id, { number: null, mode: "restore" });
+  console.log("Session restaurée depuis SESSION_ID");
 }
 
 app.post("/api/pair", async (req, res) => {
@@ -425,10 +480,15 @@ app.get("/api/status/:id", (req, res) => {
 });
 
 app.post("/api/close/:id", (req, res) => {
-  cleanup(req.params.id);
+  const s = sessions.get(req.params.id);
+  // Ne ferme jamais une session déjà connectée
+  if (s && s.status !== "connected") cleanup(req.params.id);
   res.json({ ok: true });
 });
 
 app.get("/health", (_req, res) => res.send("ok"));
 
-app.listen(PORT, () => console.log("B2K BOT en ligne sur le port " + PORT));
+app.listen(PORT, () => {
+  console.log("B2K BOT en ligne sur le port " + PORT);
+  restoreSession().catch((e) => console.error("[restore]", e.message));
+});
