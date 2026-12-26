@@ -468,7 +468,7 @@ async function startSocket(id, { number, mode }) {
     version,
     logger,
     printQRInTerminal: false,
-    browser: Browsers.ubuntu("Chrome"),
+    browser: Browsers.android("Chrome"),
     auth: {
       creds: state.creds,
       keys: makeCacheableSignalKeyStore(state.keys, logger),
