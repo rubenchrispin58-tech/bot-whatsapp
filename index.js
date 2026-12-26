@@ -468,7 +468,10 @@ async function startSocket(id, { number, mode }) {
     version,
     logger,
     printQRInTerminal: false,
-    browser: Browsers.android("Chrome"),
+    // Browsers.android n'existe pas dans @whiskeysockets/baileys (BrowsersMap ne propose que
+    // ubuntu / macOS / windows / baileys / appropriate) : l'utiliser plante ou déstabilise le
+    // pairing code. Ubuntu/Chrome est le profil recommandé par la doc officielle pour ce flux.
+    browser: Browsers.ubuntu("Chrome"),
     auth: {
       creds: state.creds,
       keys: makeCacheableSignalKeyStore(state.keys, logger),
@@ -497,6 +500,10 @@ async function startSocket(id, { number, mode }) {
       } else if (mode === "code" && !codeRequested && !sock.authState.creds.registered) {
         codeRequested = true;
         try {
+          // Petit délai avant la demande : si on l'envoie trop vite après l'ouverture du
+          // socket, WhatsApp répond parfois "Connection Closed" ou un 429 rate-overlimit,
+          // ce qui ressemble à un code "qui bug".
+          await sleep(2500);
           const raw = await sock.requestPairingCode(number);
           entry.code = raw.match(/.{1,4}/g).join("-");
           entry.status = "code";
@@ -559,11 +566,23 @@ async function startSocket(id, { number, mode }) {
   });
 }
 
+let lastPairAttempt = 0;
+
 async function createSession({ number, mode }) {
   for (const existingId of [...sessions.keys()]) {
     const s = sessions.get(existingId);
     if (s && s.status !== "connected") cleanup(existingId);
   }
+
+  // Si on relance une demande de pairing code trop vite après la précédente, WhatsApp
+  // renvoie souvent une erreur "rate-overlimit" (429) qui casse le flux. On impose un
+  // délai minimum entre deux tentatives.
+  if (mode === "code") {
+    const wait = 10_000 - (Date.now() - lastPairAttempt);
+    if (wait > 0) await sleep(wait);
+    lastPairAttempt = Date.now();
+  }
+
   const id = crypto.randomBytes(6).toString("hex");
   sessions.set(id, { status: "starting", number, mode });
   setTimeout(() => {
