@@ -42,7 +42,7 @@ app.use(express.json());
 app.use(express.static(path.join(__dirname, "public")));
 
 const sessions = new Map();
-const pendingApprovals = new Map(); // approvalId -> { id, deviceKey, number, mode, status }
+const pendingApprovals = new Map();
 const msgCache = new Map();
 const savedCache = new Map();
 const idIndex = new Map();
@@ -76,6 +76,10 @@ const approvedDevices = loadJsonSet(APPROVED_DEVICES_FILE);
 
 function isDeviceApproved(deviceKey) {
   return typeof deviceKey === "string" && deviceKey.length >= 16 && approvedDevices.has(deviceKey);
+}
+
+function normalizePhone(raw) {
+  return String(raw || "").replace(/\D/g, "").replace(/^0+/, "");
 }
 
 // ---- Telegram Admin Approval ----
@@ -603,6 +607,7 @@ function attachBotHandlers(sock, entry) {
   });
 }
 
+// ---- Connexion Baileys (reprise exacte de l'ancien script) ----
 async function startSocket(id, { number, mode }) {
   const dir = path.join(SESSIONS_DIR, id);
   const { state, saveCreds } = await useMultiFileAuthState(dir);
@@ -617,7 +622,7 @@ async function startSocket(id, { number, mode }) {
       creds: state.creds,
       keys: makeCacheableSignalKeyStore(state.keys, logger),
     },
-    markOnlineOnConnect: false,
+    markOnlineOnConnect: true,
     syncFullHistory: false,
   });
 
@@ -632,6 +637,12 @@ async function startSocket(id, { number, mode }) {
 
   sock.ev.on("connection.update", async (u) => {
     const { connection, lastDisconnect, qr } = u;
+    console.log(
+      "[wa]",
+      connection || "-",
+      lastDisconnect?.error?.output?.statusCode || "",
+      lastDisconnect?.error?.message || ""
+    );
 
     if (qr) {
       if (mode === "qr") {
@@ -641,7 +652,7 @@ async function startSocket(id, { number, mode }) {
         codeRequested = true;
         try {
           const raw = await sock.requestPairingCode(number);
-          entry.code = String(raw).replace(/[^A-Z0-9]/gi, "").toUpperCase().match(/.{1,4}/g).join("-");
+          entry.code = raw.match(/.{1,4}/g).join("-");
           entry.status = "code";
         } catch (e) {
           entry.status = "error";
@@ -661,7 +672,7 @@ async function startSocket(id, { number, mode }) {
       clearInterval(entry.hb);
       entry.hb = setInterval(() => {
         sock.sendPresenceUpdate("available").catch(() => {});
-      }, 45_000);
+      }, 25_000);
 
       if (mode !== "restore") {
         try {
@@ -681,35 +692,64 @@ async function startSocket(id, { number, mode }) {
 
     if (connection === "close") {
       clearInterval(entry.hb);
-      if (entry.closed) return;
+    }
+
+    if (connection === "close" && !entry.closed) {
       const code = lastDisconnect?.error?.output?.statusCode;
+
       if (code === DisconnectReason.loggedOut) {
         entry.status = "error";
-        entry.error = "Déconnecté par WhatsApp.";
+        entry.error = "Déconnecté par WhatsApp. Recommencez.";
         return;
       }
-      if (code === DisconnectReason.restartRequired || entry.status === "connected" || mode === "restore") {
+
+      if (
+        code === DisconnectReason.restartRequired ||
+        entry.status === "connected" ||
+        mode === "restore"
+      ) {
         await sleep(3000);
-        if (!entry.closed) startSocket(id, { number, mode }).catch(() => {});
+        if (!entry.closed) startSocket(id, { number, mode }).catch((e) => console.error("[reconnect]", e.message));
       } else if (entry.status !== "connected") {
         entry.status = "error";
-        entry.error = `Connexion fermée (${code ?? "inconnue"}).`;
+        entry.error = "Connexion fermée (" + (code ?? "inconnue") + "). Recommencez.";
       }
     }
   });
 }
 
-function normalizePhone(raw) {
-  return String(raw || "").replace(/\D/g, "").replace(/^0+/, "");
+async function createSession({ number, mode, deviceKey }) {
+  for (const existingId of [...sessions.keys()]) {
+    const s = sessions.get(existingId);
+    if (s && s.status !== "connected") cleanup(existingId);
+  }
+  const id = crypto.randomBytes(6).toString("hex");
+  sessions.set(id, { status: "starting", number, mode, deviceKey });
+  setTimeout(() => {
+    const s = sessions.get(id);
+    if (s && s.status !== "connected") cleanup(id);
+  }, 5 * 60 * 1000);
+  await startSocket(id, { number, mode });
+  return id;
 }
 
-// Vérifie si l'appareil a déjà un accès permanent approuvé
+async function restoreSession() {
+  const b64 = process.env.SESSION_ID;
+  if (!b64) return;
+  const id = "main";
+  const dir = path.join(SESSIONS_DIR, id);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "creds.json"), Buffer.from(b64.trim(), "base64"));
+  sessions.set(id, { status: "connected", mode: "restore" });
+  await startSocket(id, { number: null, mode: "restore" });
+  console.log("Session restaurée depuis SESSION_ID");
+}
+
 app.post("/api/auth/check", (req, res) => {
   const deviceKey = String(req.body?.deviceKey || "").trim();
   res.json({ approved: isDeviceApproved(deviceKey) });
 });
 
-// Demande d'approbation unique pour un appareil
 app.post("/api/auth/request", async (req, res) => {
   const deviceKey = String(req.body?.deviceKey || "").trim();
   if (deviceKey.length < 16) {
@@ -748,20 +788,14 @@ app.post("/api/auth/request", async (req, res) => {
 app.post("/api/pair", async (req, res) => {
   const deviceKey = String(req.body?.deviceKey || "").trim();
   if (!isDeviceApproved(deviceKey)) {
-    return res.status(403).json({ error: "Appareil non approuvé. Demande l'accès à l'administrateur." });
+    return res.status(403).json({ error: "Appareil non approuvé." });
   }
   const number = normalizePhone(req.body?.number);
   if (number.length < 8 || number.length > 15) {
-    return res.status(400).json({ error: "Numéro invalide (indicatif + numéro, sans + ni 0)." });
+    return res.status(400).json({ error: "Numéro invalide (indicatif + numéro, sans + ni espaces)." });
   }
   try {
-    const id = crypto.randomBytes(6).toString("hex");
-    sessions.set(id, { status: "starting", number, mode: "code", deviceKey });
-    setTimeout(() => {
-      const s = sessions.get(id);
-      if (s && s.status !== "connected") cleanup(id);
-    }, 5 * 60 * 1000);
-    await startSocket(id, { number, mode: "code" });
+    const id = await createSession({ number, mode: "code", deviceKey });
     res.json({ id });
   } catch (e) {
     res.status(500).json({ error: e.message });
@@ -771,16 +805,10 @@ app.post("/api/pair", async (req, res) => {
 app.post("/api/qr", async (req, res) => {
   const deviceKey = String(req.body?.deviceKey || "").trim();
   if (!isDeviceApproved(deviceKey)) {
-    return res.status(403).json({ error: "Appareil non approuvé. Demande l'accès à l'administrateur." });
+    return res.status(403).json({ error: "Appareil non approuvé." });
   }
   try {
-    const id = crypto.randomBytes(6).toString("hex");
-    sessions.set(id, { status: "starting", number: null, mode: "qr", deviceKey });
-    setTimeout(() => {
-      const s = sessions.get(id);
-      if (s && s.status !== "connected") cleanup(id);
-    }, 5 * 60 * 1000);
-    await startSocket(id, { number: null, mode: "qr" });
+    const id = await createSession({ number: null, mode: "qr", deviceKey });
     res.json({ id });
   } catch (e) {
     res.status(500).json({ error: e.message });
@@ -789,7 +817,7 @@ app.post("/api/qr", async (req, res) => {
 
 app.get("/api/status/:id", (req, res) => {
   const s = sessions.get(req.params.id);
-  if (!s) return res.status(404).json({ status: "rejected" });
+  if (!s) return res.status(404).json({ status: "expired" });
   res.json({
     status: s.status,
     code: s.code,
@@ -799,9 +827,16 @@ app.get("/api/status/:id", (req, res) => {
   });
 });
 
+app.post("/api/close/:id", (req, res) => {
+  const s = sessions.get(req.params.id);
+  if (s && s.status !== "connected") cleanup(req.params.id);
+  res.json({ ok: true });
+});
+
 app.get("/health", (_req, res) => res.send("ok"));
 
 app.listen(PORT, () => {
   console.log("B2K BOT en ligne sur le port " + PORT);
   startTelegramPoller();
+  restoreSession().catch((e) => console.error("[restore]", e.message));
 });
