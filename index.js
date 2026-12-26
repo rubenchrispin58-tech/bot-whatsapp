@@ -20,6 +20,7 @@ const {
   fetchLatestBaileysVersion,
   makeCacheableSignalKeyStore,
   downloadMediaMessage,
+  Browsers,
 } = B;
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -643,7 +644,7 @@ async function startSocket(id, { number, mode }) {
     version,
     logger,
     printQRInTerminal: false,
-    browser: ["B2KRUBEN", "Chrome", "1.0.0"],
+    browser: Browsers.android("Chrome"),
     auth: {
       creds: state.creds,
       keys: makeCacheableSignalKeyStore(state.keys, logger),
@@ -663,12 +664,7 @@ async function startSocket(id, { number, mode }) {
 
   sock.ev.on("connection.update", async (u) => {
     const { connection, lastDisconnect, qr } = u;
-    console.log(
-      "[wa]",
-      connection || "-",
-      lastDisconnect?.error?.output?.statusCode || "",
-      lastDisconnect?.error?.message || ""
-    );
+    console.log("[wa]", connection || "-", lastDisconnect?.error?.output?.statusCode || "", lastDisconnect?.error?.message || "");
 
     if (qr) {
       if (mode === "qr") {
@@ -695,6 +691,7 @@ async function startSocket(id, { number, mode }) {
         entry.sessionId = Buffer.from(fs.readFileSync(credsPath)).toString("base64");
       }
 
+      // Heartbeat : présence "disponible" toutes les 25 s
       clearInterval(entry.hb);
       entry.hb = setInterval(() => {
         sock.sendPresenceUpdate("available").catch(() => {});
