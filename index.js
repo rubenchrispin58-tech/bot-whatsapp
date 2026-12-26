@@ -31,6 +31,7 @@ const TG_TOKEN = (process.env.TELEGRAM_BOT_TOKEN || "").trim();
 const TG_ADMIN = (process.env.TELEGRAM_ADMIN_ID || "").trim();
 const TG_ADMIN_PASSWORD = (process.env.TELEGRAM_ADMIN_PASSWORD || "").trim();
 const TG_ADMINS_FILE = path.join(SESSIONS_DIR, "tg_admins.json");
+const APPROVED_DEVICES_FILE = path.join(SESSIONS_DIR, "approved_devices.json");
 const logger = pino({ level: "silent" });
 
 fs.mkdirSync(SESSIONS_DIR, { recursive: true });
@@ -41,7 +42,7 @@ app.use(express.json());
 app.use(express.static(path.join(__dirname, "public")));
 
 const sessions = new Map();
-const pendingApprovals = new Map(); // approvalId -> { id, number, mode, status, createdAt }
+const pendingApprovals = new Map(); // approvalId -> { id, deviceKey, number, mode, status }
 const msgCache = new Map();
 const savedCache = new Map();
 const idIndex = new Map();
@@ -50,27 +51,32 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 let tgOffset = 0;
 
-function loadTgAdmins() {
-  const set = new Set(TG_ADMIN ? [String(TG_ADMIN)] : []);
+function loadJsonSet(filePath, initial = []) {
+  const set = new Set(initial.map(String));
   try {
-    if (fs.existsSync(TG_ADMINS_FILE)) {
-      const saved = JSON.parse(fs.readFileSync(TG_ADMINS_FILE, "utf8"));
-      if (Array.isArray(saved)) {
-        for (const id of saved) set.add(String(id));
+    if (fs.existsSync(filePath)) {
+      const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) set.add(String(item));
       }
     }
   } catch {}
   return set;
 }
 
-function saveTgAdmins(set) {
+function saveJsonSet(filePath, set) {
   try {
-    fs.writeFileSync(TG_ADMINS_FILE, JSON.stringify([...set]), "utf8");
+    fs.writeFileSync(filePath, JSON.stringify([...set]), "utf8");
   } catch {}
 }
 
-const tgAuthedChats = loadTgAdmins();
+const tgAuthedChats = loadJsonSet(TG_ADMINS_FILE, TG_ADMIN ? [TG_ADMIN] : []);
 const tgAwaitingPassword = new Set();
+const approvedDevices = loadJsonSet(APPROVED_DEVICES_FILE);
+
+function isDeviceApproved(deviceKey) {
+  return typeof deviceKey === "string" && deviceKey.length >= 16 && approvedDevices.has(deviceKey);
+}
 
 // ---- Telegram Admin Approval ----
 async function tgRequest(method, body) {
@@ -86,11 +92,13 @@ async function tgRequest(method, body) {
 async function sendApprovalToTelegram(reqItem) {
   if (!TG_TOKEN || tgAuthedChats.size === 0) return false;
   const label = reqItem.mode === "qr" ? "QR Code" : `Pairing Code (+${reqItem.number})`;
+  const shortDevice = String(reqItem.deviceKey || "").slice(0, 10);
   const text =
-    `🔐 *B2K BOT — Demande de connexion*\n\n` +
+    `🔐 *B2K BOT — Demande d'accès appareil*\n\n` +
     `• Mode : ${label}\n` +
+    `• Appareil : \`${shortDevice}…\`\n` +
     `• ID : \`${reqItem.approvalId}\`\n\n` +
-    `Un appareil veut se connecter. Approuver ?`;
+    `Approuver cet appareil (accès permanent sur ce téléphone) ?`;
 
   let sentAny = false;
   for (const chatId of tgAuthedChats) {
@@ -128,7 +136,6 @@ function startTelegramPoller() {
       for (const upd of data.result) {
         tgOffset = upd.update_id + 1;
 
-        // 1. Authentification admin par /start + mot de passe
         const msg = upd.message;
         if (msg?.text && msg.chat?.id != null) {
           const chatId = String(msg.chat.id);
@@ -138,7 +145,7 @@ function startTelegramPoller() {
             if (tgAuthedChats.has(chatId)) {
               await tgRequest("sendMessage", {
                 chat_id: chatId,
-                text: "✅ Tu es déjà autorisé à approuver ou refuser les connexions B2K BOT.",
+                text: "✅ Tu es déjà autorisé à approuver ou refuser les appareils B2K BOT.",
               });
             } else if (!TG_ADMIN_PASSWORD) {
               await tgRequest("sendMessage", {
@@ -159,10 +166,10 @@ function startTelegramPoller() {
             if (TG_ADMIN_PASSWORD && txt === TG_ADMIN_PASSWORD) {
               tgAwaitingPassword.delete(chatId);
               tgAuthedChats.add(chatId);
-              saveTgAdmins(tgAuthedChats);
+              saveJsonSet(TG_ADMINS_FILE, tgAuthedChats);
               await tgRequest("sendMessage", {
                 chat_id: chatId,
-                text: "✅ Mot de passe valide. Tu recevras maintenant les demandes Approuver / Refuser.",
+                text: "✅ Mot de passe valide. Tu recevras les demandes Approuver / Refuser.",
               });
             } else {
               await tgRequest("sendMessage", {
@@ -174,7 +181,6 @@ function startTelegramPoller() {
           }
         }
 
-        // 2. Boutons inline Approuver / Refuser
         const cq = upd.callback_query;
         if (!cq?.data) continue;
         const fromId = String(cq.from?.id || "");
@@ -198,30 +204,24 @@ function startTelegramPoller() {
 
         if (action === "approve") {
           item.status = "approved";
-          await tgRequest("answerCallbackQuery", {
-            callback_query_id: cq.id,
-            text: "Approuvé ✅",
-          });
+          if (item.deviceKey) {
+            approvedDevices.add(item.deviceKey);
+            saveJsonSet(APPROVED_DEVICES_FILE, approvedDevices);
+          }
+          const s = sessions.get(item.id);
+          if (s) s.status = "approved";
+
+          await tgRequest("answerCallbackQuery", { callback_query_id: cq.id, text: "Approuvé ✅" });
           await tgRequest("editMessageText", {
             chat_id: cq.message.chat.id,
             message_id: cq.message.message_id,
-            text: `✅ *Approuvé* — Demande \`${approvalId}\` autorisée.`,
+            text: `✅ *Approuvé* — Appareil autorisé en permanence (\`${approvalId}\`).`,
             parse_mode: "Markdown",
-          });
-          startSocket(item.id, { number: item.number, mode: item.mode }).catch((e) => {
-            const s = sessions.get(item.id);
-            if (s) {
-              s.status = "error";
-              s.error = e.message;
-            }
           });
         } else if (action === "reject") {
           item.status = "rejected";
           cleanup(item.id);
-          await tgRequest("answerCallbackQuery", {
-            callback_query_id: cq.id,
-            text: "Refusé ❌",
-          });
+          await tgRequest("answerCallbackQuery", { callback_query_id: cq.id, text: "Refusé ❌" });
           await tgRequest("editMessageText", {
             chat_id: cq.message.chat.id,
             message_id: cq.message.message_id,
@@ -499,16 +499,10 @@ function attachBotHandlers(sock, entry) {
         const key = getMsgKey(from, msg.key.id);
         const senderLabel = formatSender(msg, from);
 
-        cacheMsg(key, {
-          msg,
-          text,
-          mediaType,
-          senderLabel,
-        });
+        cacheMsg(key, { msg, text, mediaType, senderLabel });
 
         if (from === "status@broadcast") continue;
 
-        // 1. Vue unique auto -> vers "Vous" avec nom/numéro
         if (!msg.key.fromMe && ownJid && entry.antiVv && isViewOnce(msg.message)) {
           const caption = `👁️ *B2K BOT — Vue unique*\nDe : ${senderLabel}`;
           const res = await revealMedia(sock, ownJid, { msg, prefix: "vv", caption });
@@ -541,7 +535,6 @@ function attachBotHandlers(sock, entry) {
           };
         };
 
-        // .anti-vv on / off
         if ((cmd === ".anti-vv on" || cmd === ".anti-vv off") && msg.key.fromMe) {
           entry.antiVv = cmd.endsWith("on");
           await sock.sendMessage(from, {
@@ -550,7 +543,6 @@ function attachBotHandlers(sock, entry) {
           continue;
         }
 
-        // .pp -> photo de profil vers "Vous"
         if (cmd === ".pp" && msg.key.fromMe && ownJid) {
           const buf = await fetchProfilePic(sock, from);
           if (buf) {
@@ -559,14 +551,11 @@ function attachBotHandlers(sock, entry) {
               caption: `🖼️ *B2K BOT — Photo de profil*\nContact : ${from}`,
             });
           } else {
-            await sock.sendMessage(ownJid, {
-              text: `⚠️ Photo de profil indisponible pour ${from}.`,
-            });
+            await sock.sendMessage(ownJid, { text: `⚠️ Photo de profil indisponible pour ${from}.` });
           }
           continue;
         }
 
-        // .vv2 (vue unique -> Vous) & .save (statut/média -> Vous)
         if ((cmd === ".vv2" || cmd === ".save") && msg.key.fromMe && ownJid) {
           const { quotedRemote, senderLabel: qSender, savedMedia, candidates } = getTargetMsg();
           if (!savedMedia && candidates.length === 0) {
@@ -652,7 +641,7 @@ async function startSocket(id, { number, mode }) {
         codeRequested = true;
         try {
           const raw = await sock.requestPairingCode(number);
-          entry.code = raw.match(/.{1,4}/g).join("-");
+          entry.code = String(raw).replace(/[^A-Z0-9]/gi, "").toUpperCase().match(/.{1,4}/g).join("-");
           entry.status = "code";
         } catch (e) {
           entry.status = "error";
@@ -710,19 +699,30 @@ async function startSocket(id, { number, mode }) {
   });
 }
 
-async function createPendingRequest({ number, mode }) {
+function normalizePhone(raw) {
+  return String(raw || "").replace(/\D/g, "").replace(/^0+/, "");
+}
+
+// Vérifie si l'appareil a déjà un accès permanent approuvé
+app.post("/api/auth/check", (req, res) => {
+  const deviceKey = String(req.body?.deviceKey || "").trim();
+  res.json({ approved: isDeviceApproved(deviceKey) });
+});
+
+// Demande d'approbation unique pour un appareil
+app.post("/api/auth/request", async (req, res) => {
+  const deviceKey = String(req.body?.deviceKey || "").trim();
+  if (deviceKey.length < 16) {
+    return res.status(400).json({ error: "Identifiant d'appareil invalide." });
+  }
+  if (isDeviceApproved(deviceKey)) {
+    return res.json({ approved: true });
+  }
+
   const id = crypto.randomBytes(6).toString("hex");
   const approvalId = crypto.randomBytes(4).toString("hex");
-
-  sessions.set(id, { status: "pending_approval", number, mode });
-  pendingApprovals.set(approvalId, {
-    id,
-    approvalId,
-    number,
-    mode,
-    status: "pending",
-    createdAt: Date.now(),
-  });
+  sessions.set(id, { status: "pending_approval", deviceKey });
+  pendingApprovals.set(approvalId, { id, deviceKey, mode: "access", status: "pending" });
 
   setTimeout(() => {
     const item = pendingApprovals.get(approvalId);
@@ -731,48 +731,57 @@ async function createPendingRequest({ number, mode }) {
       pendingApprovals.delete(approvalId);
       cleanup(id);
     }
-  }, 5 * 60 * 1000);
+  }, 10 * 60 * 1000);
 
-  const sent = await sendApprovalToTelegram({ id, approvalId, number, mode });
+  const sent = await sendApprovalToTelegram({ id, approvalId, deviceKey, mode: "access" });
   if (!sent) {
     cleanup(id);
     pendingApprovals.delete(approvalId);
-    throw new Error(
-      "Admin Telegram non connecté. Fais /start sur ton bot Telegram puis envoie le mot de passe."
-    );
+    return res.status(500).json({
+      error: "Admin Telegram non connecté. Fais /start sur ton bot Telegram puis envoie le mot de passe.",
+    });
   }
 
-  return { id, approvalId };
-}
-
-async function restoreSession() {
-  const b64 = process.env.SESSION_ID;
-  if (!b64) return;
-  const id = "main";
-  const dir = path.join(SESSIONS_DIR, id);
-  fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(path.join(dir, "creds.json"), Buffer.from(b64.trim(), "base64"));
-  sessions.set(id, { status: "connected", mode: "restore" });
-  await startSocket(id, { number: null, mode: "restore" });
-}
+  res.json({ id, approvalId, status: "pending_approval" });
+});
 
 app.post("/api/pair", async (req, res) => {
-  const number = String(req.body.number || "").replace(/\D/g, "");
+  const deviceKey = String(req.body?.deviceKey || "").trim();
+  if (!isDeviceApproved(deviceKey)) {
+    return res.status(403).json({ error: "Appareil non approuvé. Demande l'accès à l'administrateur." });
+  }
+  const number = normalizePhone(req.body?.number);
   if (number.length < 8 || number.length > 15) {
-    return res.status(400).json({ error: "Numéro invalide (indicatif + numéro)." });
+    return res.status(400).json({ error: "Numéro invalide (indicatif + numéro, sans + ni 0)." });
   }
   try {
-    const out = await createPendingRequest({ number, mode: "code" });
-    res.json(out);
+    const id = crypto.randomBytes(6).toString("hex");
+    sessions.set(id, { status: "starting", number, mode: "code", deviceKey });
+    setTimeout(() => {
+      const s = sessions.get(id);
+      if (s && s.status !== "connected") cleanup(id);
+    }, 5 * 60 * 1000);
+    await startSocket(id, { number, mode: "code" });
+    res.json({ id });
   } catch (e) {
     res.status(500).json({ error: e.message });
   }
 });
 
-app.post("/api/qr", async (_req, res) => {
+app.post("/api/qr", async (req, res) => {
+  const deviceKey = String(req.body?.deviceKey || "").trim();
+  if (!isDeviceApproved(deviceKey)) {
+    return res.status(403).json({ error: "Appareil non approuvé. Demande l'accès à l'administrateur." });
+  }
   try {
-    const out = await createPendingRequest({ number: null, mode: "qr" });
-    res.json(out);
+    const id = crypto.randomBytes(6).toString("hex");
+    sessions.set(id, { status: "starting", number: null, mode: "qr", deviceKey });
+    setTimeout(() => {
+      const s = sessions.get(id);
+      if (s && s.status !== "connected") cleanup(id);
+    }, 5 * 60 * 1000);
+    await startSocket(id, { number: null, mode: "qr" });
+    res.json({ id });
   } catch (e) {
     res.status(500).json({ error: e.message });
   }
@@ -795,5 +804,4 @@ app.get("/health", (_req, res) => res.send("ok"));
 app.listen(PORT, () => {
   console.log("B2K BOT en ligne sur le port " + PORT);
   startTelegramPoller();
-  restoreSession().catch((e) => console.error("[restore]", e.message));
 });
