@@ -38,6 +38,7 @@ app.use(express.static(path.join(__dirname, "public")));
 
 const sessions = new Map();
 const msgCache = new Map();
+const savedCache = new Map(); // médias déjà téléchargés (vues uniques) : clé -> saved
 const notifiedDeletes = new Set();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -48,6 +49,11 @@ function getMsgKey(jid, id) {
 function cacheMsg(key, value) {
   msgCache.set(key, value);
   if (msgCache.size > 2000) msgCache.delete(msgCache.keys().next().value);
+}
+
+function cacheSaved(key, saved) {
+  savedCache.set(key, saved);
+  if (savedCache.size > 30) savedCache.delete(savedCache.keys().next().value);
 }
 
 function unwrapEphemeral(message) {
@@ -69,13 +75,11 @@ function unwrapViewOnce(message) {
   );
 }
 
-// Retourne le contenu "interne" d'un message, vue unique ou non
 function getInner(message) {
   const base = unwrapEphemeral(message);
   return unwrapViewOnce(base) || base;
 }
 
-// Vrai si le message est une vue unique (ancien format avec enveloppe OU nouveau format avec drapeau)
 function isViewOnce(message) {
   const base = unwrapEphemeral(message);
   if (!base) return false;
@@ -105,7 +109,8 @@ function getExtension(mime = "", mediaType = "") {
   return "bin";
 }
 
-async function saveMediaBuffer(msg, prefix = "b2k") {
+// IMPORTANT : on passe sock pour fournir reuploadRequest (corrige "ctx.reuploadRequest is not a function")
+async function saveMediaBuffer(sock, msg, prefix = "b2k") {
   const mediaType = detectMedia(msg);
   if (!mediaType) return null;
 
@@ -120,7 +125,7 @@ async function saveMediaBuffer(msg, prefix = "b2k") {
     { ...msg, message: inner },
     "buffer",
     {},
-    { logger, reuploadRequest: null }
+    { logger, reuploadRequest: sock.updateMediaMessage }
   );
 
   const ext = getExtension(mime, mediaType);
@@ -175,7 +180,7 @@ function attachBotHandlers(sock) {
     const header = `🗑️ *B2K BOT — Message supprimé*\nChat : ${from}\nAuteur : ${cached.sender}`;
     if (cached.mediaType) {
       try {
-        const saved = await saveMediaBuffer(cached.msg, "deleted");
+        const saved = savedCache.get(k) || (await saveMediaBuffer(sock, cached.msg, "deleted"));
         await sock.sendMessage(ownJid, { text: `${header}\nType : ${cached.mediaType}` });
         if (saved) await sendMedia(sock, ownJid, saved, "🗑️ Média supprimé");
       } catch (err) {
@@ -214,9 +219,9 @@ function attachBotHandlers(sock) {
           "";
         const cmd = text.trim().toLowerCase();
         const mediaType = detectMedia(msg);
+        const key = getMsgKey(from, msg.key.id);
 
-        // Cache pour anti-delete, .vv, .vv2 et statuts
-        cacheMsg(getMsgKey(from, msg.key.id), {
+        cacheMsg(key, {
           msg,
           text,
           mediaType,
@@ -225,21 +230,25 @@ function attachBotHandlers(sock) {
 
         if (from === "status@broadcast") continue;
 
-        // 1. Vue unique reçue -> envoyée vers TOI-MÊME ("Vous")
+        // 1. Vue unique reçue -> téléchargée tout de suite, envoyée vers "Vous"
         if (!msg.key.fromMe && ownJid && isViewOnce(msg.message)) {
           try {
-            const saved = await saveMediaBuffer(msg, "vv");
+            const saved = await saveMediaBuffer(sock, msg, "vv");
             if (saved) {
+              cacheSaved(key, saved);
               const caption = `👁️ *B2K BOT — Vue unique*\nDe : ${msg.key.participant || from}\nFichier : ${saved.fileName}`;
               await sendMedia(sock, ownJid, saved, caption);
             }
           } catch (err) {
             console.error("[vue-unique]", err.message);
+            try {
+              await sock.sendMessage(ownJid, { text: `⚠️ Vue unique reçue de ${from}, téléchargement impossible : ${err.message}` });
+            } catch {}
           }
           continue;
         }
 
-        // Récupère le message cité (cache ou quotedMessage direct)
+        // Récupère le message cité (copie déjà téléchargée, cache, ou quotedMessage direct)
         const getTargetMsg = () => {
           const ctx =
             base?.extendedTextMessage?.contextInfo ||
@@ -248,9 +257,11 @@ function attachBotHandlers(sock) {
           const quotedId = ctx?.stanzaId;
           const quotedRemote = ctx?.remoteJid || from;
           const quotedRaw = ctx?.quotedMessage;
-          const cached = quotedId ? msgCache.get(getMsgKey(quotedRemote, quotedId)) : null;
+          const qKey = quotedId ? getMsgKey(quotedRemote, quotedId) : null;
+          const cached = qKey ? msgCache.get(qKey) : null;
           return {
             quotedRemote,
+            savedMedia: qKey ? savedCache.get(qKey) : null,
             targetMsg:
               cached?.msg ||
               (quotedRaw
@@ -259,15 +270,15 @@ function attachBotHandlers(sock) {
           };
         };
 
-        // 2. Commande .vv -> renvoie le média dans la discussion actuelle (vous seulement)
+        // 2. .vv -> renvoie le média dans la discussion actuelle (vous seulement)
         if (cmd === ".vv" && msg.key.fromMe) {
-          const { targetMsg } = getTargetMsg();
-          if (!targetMsg?.message) {
+          const { targetMsg, savedMedia } = getTargetMsg();
+          if (!targetMsg?.message && !savedMedia) {
             await sock.sendMessage(from, { text: "⚠️ Réponds à une vue unique ou un média avec .vv" });
             continue;
           }
           try {
-            const saved = await saveMediaBuffer(targetMsg, "vv_cmd");
+            const saved = savedMedia || (await saveMediaBuffer(sock, targetMsg, "vv_cmd"));
             if (!saved) {
               await sock.sendMessage(from, { text: "❌ Aucun média trouvé dans ce message." });
               continue;
@@ -280,11 +291,11 @@ function attachBotHandlers(sock) {
           continue;
         }
 
-        // 3. Commandes .vv2 / .save / .status -> envoie uniquement vers "Vous"
+        // 3. .vv2 / .save / .status -> envoie uniquement vers "Vous"
         if ((cmd === ".vv2" || cmd === ".save" || cmd === ".status") && msg.key.fromMe && ownJid) {
-          const { quotedRemote, targetMsg } = getTargetMsg();
+          const { quotedRemote, targetMsg, savedMedia } = getTargetMsg();
 
-          if (!targetMsg?.message) {
+          if (!targetMsg?.message && !savedMedia) {
             await sock.sendMessage(ownJid, {
               text: `⚠️ *${cmd}* : réponds à une vue unique, une photo, une vidéo ou un statut.`,
             });
@@ -292,7 +303,7 @@ function attachBotHandlers(sock) {
           }
 
           try {
-            const saved = await saveMediaBuffer(targetMsg, cmd.replace(".", ""));
+            const saved = savedMedia || (await saveMediaBuffer(sock, targetMsg, cmd.replace(".", "")));
             if (saved) {
               const label = quotedRemote === "status@broadcast" ? "Statut" : cmd;
               const caption = `📥 *B2K BOT — ${label}*\nSource : ${quotedRemote}\nFichier : ${saved.fileName}`;
@@ -357,6 +368,7 @@ async function startSocket(id, { number, mode }) {
 
   sock.ev.on("connection.update", async (u) => {
     const { connection, lastDisconnect, qr } = u;
+    console.log("[wa]", connection || "-", lastDisconnect?.error?.output?.statusCode || "", lastDisconnect?.error?.message || "");
 
     if (qr) {
       if (mode === "qr") {
@@ -401,7 +413,6 @@ async function startSocket(id, { number, mode }) {
         return;
       }
 
-      // Reconnexion automatique : après la saisie du code, ou si une session déjà liée coupe
       if (
         code === DisconnectReason.restartRequired ||
         entry.status === "connected" ||
@@ -432,7 +443,6 @@ async function createSession({ number, mode }) {
   return id;
 }
 
-// Restaure la session au démarrage à partir de la variable d'environnement SESSION_ID
 async function restoreSession() {
   const b64 = process.env.SESSION_ID;
   if (!b64) return;
@@ -481,7 +491,6 @@ app.get("/api/status/:id", (req, res) => {
 
 app.post("/api/close/:id", (req, res) => {
   const s = sessions.get(req.params.id);
-  // Ne ferme jamais une session déjà connectée
   if (s && s.status !== "connected") cleanup(req.params.id);
   res.json({ ok: true });
 });
