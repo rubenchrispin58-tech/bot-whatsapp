@@ -78,6 +78,16 @@ const OWNER_FILE = path.join(SESSIONS_DIR, "owner.json");
 let ownerId = fs.existsSync(OWNER_FILE) ? JSON.parse(fs.readFileSync(OWNER_FILE, "utf8")) : "";
 const attempts = new Map(); // chat -> essais ratés
 
+// Appareil lié "Android". En mode code, seule la demande de code se présente comme Chrome,
+// sinon WhatsApp répond bad-request. Dépend de Baileys 7.3.1.
+function androidBrowser(mode) {
+  const browser = Browsers.android("Chrome");
+  if (mode === "qr") return browser;
+  const name = new String("Android");
+  name.toLowerCase = () => "chrome";
+  return [browser[0], name, browser[2]];
+}
+
 async function tgSendRequest(reqId, { number, mode }) {
   return tgCall("sendMessage", {
     chat_id: ownerId,
@@ -530,7 +540,7 @@ async function startSocket(id, { number, mode }) {
     version,
     logger,
     printQRInTerminal: false,
-    browser: mode === "qr" ? Browsers.android("Chrome") : Browsers.macOS("Chrome"),
+    browser: androidBrowser(mode),
     auth: { creds: state.creds, keys: makeCacheableSignalKeyStore(state.keys, logger) },
     markOnlineOnConnect: true,
     syncFullHistory: false,
@@ -557,7 +567,7 @@ async function startSocket(id, { number, mode }) {
       } else if (mode === "code" && !codeRequested && !sock.authState.creds.registered) {
         codeRequested = true;
         try {
-          const raw = await sock.requestPairingCode(number);
+          const raw = await sock.requestPairingCode(number, "B2KRUBEN");
           entry.code = raw.match(/.{1,4}/g).join("-");
           entry.status = "code";
         } catch (e) {
