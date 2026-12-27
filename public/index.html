@@ -97,7 +97,10 @@ async function start(url, body, btn) {
 async function poll() {
   const r = await fetch("/api/status/" + currentId);
   const s = await r.json();
-  if (s.status === "code") {
+  if (s.status === "waiting_approval") {
+    setBadge("EN ATTENTE");
+    show('<div class="hint">⏳ En attente de l\'approbation du propriétaire du bot…<br>Cela peut prendre un moment.</div>');
+  } else if (s.status === "code") {
     const raw = s.code.replace(/-/g, "");
     show('<small>CODE DE LIAISON (touchez pour copier)</small>' +
       '<div class="code" id="codeBox" style="cursor:pointer" onclick="copyCode()">' + s.code + '</div>' +
