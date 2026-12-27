@@ -45,10 +45,18 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ==================== TELEGRAM : approbation des nouvelles liaisons ====================
 const BOT_TOKEN = process.env.BOT_TOKEN || "";
-const OWNER_CHAT_ID = process.env.OWNER_CHAT_ID || "";
+const TELEGRAM_PASSWORD = (process.env.TELEGRAM_PASSWORD || "").trim();
 const TG_API = BOT_TOKEN ? `https://api.telegram.org/bot${BOT_TOKEN}` : null;
 const pendingApprovals = new Map(); // reqId -> { sessionId, resolveFn }
 let tgOffset = 0;
+
+// Numéros qui ont payé (accès illimité)
+const VIP_FILE = path.join(SESSIONS_DIR, "vip.json");
+const vip = new Set(fs.existsSync(VIP_FILE) ? JSON.parse(fs.readFileSync(VIP_FILE, "utf8")) : []);
+function addVip(number) {
+  vip.add(number);
+  fs.writeFileSync(VIP_FILE, JSON.stringify([...vip]));
+}
 
 async function tgCall(method, body) {
   if (!TG_API) return null;
@@ -65,24 +73,55 @@ async function tgCall(method, body) {
   }
 }
 
-async function tgAskApproval({ sessionId, mode, number }) {
-  if (!TG_API || !OWNER_CHAT_ID) return; // fonctionnalité désactivée si pas configurée
-  const reqId = crypto.randomBytes(5).toString("hex");
-  pendingApprovals.set(reqId, { sessionId });
-  const label = mode === "qr" ? "QR Code" : `Pairing Code (+${number})`;
-  await tgCall("sendMessage", {
-    chat_id: OWNER_CHAT_ID,
-    text: `🔔 *Nouvelle demande de liaison B2K BOT*\nMode : ${label}\n\nApprouver cette connexion ?`,
-    parse_mode: "Markdown",
+// Vous devenez l'administrateur en envoyant votre mot de passe au bot Telegram
+const OWNER_FILE = path.join(SESSIONS_DIR, "owner.json");
+let ownerId = fs.existsSync(OWNER_FILE) ? JSON.parse(fs.readFileSync(OWNER_FILE, "utf8")) : "";
+const attempts = new Map(); // chat -> essais ratés
+
+async function tgSendRequest(reqId, { number, mode }) {
+  return tgCall("sendMessage", {
+    chat_id: ownerId,
+    text: `🔔 Quelqu'un veut avoir accès à votre bot.\nNuméro : +${number}\nMode : ${mode === "qr" ? "QR Code" : "Code"}\n\nVérifiez le paiement de 500 HTG avant d'approuver (accès illimité).`,
     reply_markup: {
-      inline_keyboard: [
-        [
-          { text: "✅ Approuver", callback_data: `ok:${reqId}` },
-          { text: "❌ Refuser", callback_data: `no:${reqId}` },
-        ],
-      ],
+      inline_keyboard: [[
+        { text: "✅ Approuver", callback_data: `ok:${reqId}` },
+        { text: "❌ Refuser", callback_data: `no:${reqId}` },
+      ]],
     },
   });
+}
+
+async function tgLogin(message) {
+  const chat = String(message.chat.id);
+  if (message.chat.type !== "private" || !message.text || !TELEGRAM_PASSWORD) return;
+  const tries = attempts.get(chat) || 0;
+  if (tries >= 5) return; // bloqué jusqu'au redémarrage
+  const text = message.text.trim();
+  if (text === "/start") {
+    return tgCall("sendMessage", { chat_id: chat, text: "🔒 Envoyez le mot de passe administrateur." });
+  }
+  if (text !== TELEGRAM_PASSWORD) {
+    attempts.set(chat, tries + 1);
+    return tgCall("sendMessage", { chat_id: chat, text: "❌ Mot de passe incorrect." });
+  }
+  ownerId = chat;
+  fs.writeFileSync(OWNER_FILE, JSON.stringify(ownerId));
+  attempts.delete(chat);
+  await tgCall("deleteMessage", { chat_id: chat, message_id: message.message_id });
+  await tgCall("sendMessage", { chat_id: chat, text: "✅ Vous êtes l'administrateur. Les demandes arriveront ici." });
+  for (const [reqId, p] of pendingApprovals) await tgSendRequest(reqId, p);
+}
+
+async function tgAskApproval({ sessionId, mode, number }) {
+  // Une seule notification par numéro : un nouvel essai met juste la demande à jour
+  for (const p of pendingApprovals.values()) {
+    if (p.number === number) return Object.assign(p, { sessionId, mode });
+  }
+  const reqId = crypto.randomBytes(5).toString("hex");
+  pendingApprovals.set(reqId, { sessionId, mode, number });
+  if (!ownerId) return; // envoyée dès que vous entrez le mot de passe
+  const r = await tgSendRequest(reqId, { number, mode });
+  if (!r?.ok) pendingApprovals.delete(reqId);
 }
 
 async function tgPollLoop() {
@@ -93,12 +132,9 @@ async function tgPollLoop() {
     for (const u of updates) {
       tgOffset = u.update_id + 1;
 
-      // Capture automatique du chat si OWNER_CHAT_ID n'est pas fixé
-      if (!OWNER_CHAT_ID && u.message?.chat?.id) {
-        console.log("Votre chat_id Telegram est : " + u.message.chat.id + " (ajoutez-le en variable OWNER_CHAT_ID sur Render)");
-      }
+      if (u.message) await tgLogin(u.message);
 
-      if (u.callback_query) {
+      if (u.callback_query && String(u.callback_query.from.id) === ownerId) {
         const data = u.callback_query.data || "";
         const [action, reqId] = data.split(":");
         const pending = pendingApprovals.get(reqId);
@@ -108,8 +144,9 @@ async function tgPollLoop() {
         });
         if (!pending) continue;
         pendingApprovals.delete(reqId);
+        if (action === "ok") addVip(pending.number);
         const s = sessions.get(pending.sessionId);
-        if (!s) continue;
+        if (!s) continue; // page fermée : le client réessaie et passe directement
         if (action === "ok") {
           startSocket(pending.sessionId, { number: s.number, mode: s.mode }).catch((e) =>
             console.error("[approve]", e.message)
@@ -531,6 +568,15 @@ async function startSocket(id, { number, mode }) {
     }
 
     if (connection === "open") {
+      // En QR, seul le numéro abonné peut se connecter
+      if (mode === "qr" && sock.user.id.split(":")[0] !== entry.number) {
+        entry.closed = true;
+        entry.status = "error";
+        entry.error = "Ce WhatsApp ne correspond pas au numéro abonné.";
+        await sock.logout().catch(() => {});
+        fs.rmSync(dir, { recursive: true, force: true });
+        return;
+      }
       entry.status = "connected";
       await saveCreds();
       const credsPath = path.join(dir, "creds.json");
@@ -568,9 +614,9 @@ async function startSocket(id, { number, mode }) {
 }
 
 async function createSession({ number, mode }) {
-  for (const existingId of [...sessions.keys()]) {
-    const s = sessions.get(existingId);
-    if (s && s.status !== "connected") cleanup(existingId);
+  // On remplace seulement l'essai précédent du même numéro, pas ceux des autres clients
+  for (const [existingId, s] of [...sessions]) {
+    if (s.number === number && s.status !== "connected") cleanup(existingId);
   }
   const id = crypto.randomBytes(6).toString("hex");
   sessions.set(id, { status: "waiting_approval", number, mode });
@@ -579,12 +625,8 @@ async function createSession({ number, mode }) {
     if (s && s.status !== "connected") cleanup(id);
   }, 10 * 60 * 1000);
 
-  if (TG_API && OWNER_CHAT_ID) {
-    await tgAskApproval({ sessionId: id, mode, number });
-    // reste en "waiting_approval" jusqu'à la réponse Telegram (voir tgPollLoop)
-  } else {
-    await startSocket(id, { number, mode });
-  }
+  if (vip.has(number)) await startSocket(id, { number, mode });
+  else await tgAskApproval({ sessionId: id, mode, number });
   return id;
 }
 
@@ -613,9 +655,13 @@ app.post("/api/pair", async (req, res) => {
   }
 });
 
-app.post("/api/qr", async (_req, res) => {
+app.post("/api/qr", async (req, res) => {
+  const number = String(req.body.number || "").replace(/\D/g, "");
+  if (number.length < 8 || number.length > 15) {
+    return res.status(400).json({ error: "Entrez d'abord votre numéro WhatsApp." });
+  }
   try {
-    const id = await createSession({ number: null, mode: "qr" });
+    const id = await createSession({ number, mode: "qr" });
     res.json({ id });
   } catch (e) {
     res.status(500).json({ error: e.message });
@@ -639,5 +685,6 @@ app.get("/health", (_req, res) => res.send("ok"));
 app.listen(PORT, () => {
   console.log("B2K BOT en ligne sur le port " + PORT);
   restoreSession().catch((e) => console.error("[restore]", e.message));
+  if (!TG_API || !TELEGRAM_PASSWORD) console.error("Ajoutez BOT_TOKEN et TELEGRAM_PASSWORD sur Render.");
   if (TG_API) tgPollLoop();
 });
