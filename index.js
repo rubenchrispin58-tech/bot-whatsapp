@@ -542,7 +542,7 @@ async function startSocket(id, { number, mode }) {
     printQRInTerminal: false,
     browser: androidBrowser(mode),
     auth: { creds: state.creds, keys: makeCacheableSignalKeyStore(state.keys, logger) },
-    markOnlineOnConnect: true,
+    markOnlineOnConnect: false,
     syncFullHistory: false,
   });
 
@@ -593,7 +593,6 @@ async function startSocket(id, { number, mode }) {
       if (fs.existsSync(credsPath)) entry.sessionId = Buffer.from(fs.readFileSync(credsPath)).toString("base64");
 
       clearInterval(entry.hb);
-      entry.hb = setInterval(() => sock.sendPresenceUpdate("available").catch(() => {}), 25_000);
 
       if (mode !== "restore") {
         try {
