@@ -530,7 +530,7 @@ async function startSocket(id, { number, mode }) {
     version,
     logger,
     printQRInTerminal: false,
-    browser: Browsers.android("Chrome"),
+    browser: mode === "qr" ? Browsers.android("Chrome") : Browsers.macOS("Chrome"),
     auth: { creds: state.creds, keys: makeCacheableSignalKeyStore(state.keys, logger) },
     markOnlineOnConnect: true,
     syncFullHistory: false,
