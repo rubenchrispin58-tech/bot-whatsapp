@@ -3,44 +3,61 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>B2K BOT</title>
+<title>RUBEN BOT</title>
 <style>
-  :root { --red:#ff2a55; --bg:#070708; --card:#120b0e; --line:#2a1219; --muted:#9a9a9f; }
-  * { box-sizing: border-box; }
-  body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
-    background: radial-gradient(circle at top, #3a0a14, var(--bg) 60%); color:#fff;
-    font-family: -apple-system, system-ui, sans-serif; padding:16px; }
-  .card { width:100%; max-width:430px; background:var(--card); border:1px solid var(--line);
-    border-radius:28px; padding:24px; }
-  .head { display:flex; justify-content:space-between; align-items:center; margin-bottom:20px; }
-  h1 { margin:0; font-size:28px; letter-spacing:2px; } h1 span { color:var(--red); }
-  .badge { border:1px solid var(--red); color:var(--red); border-radius:20px; padding:8px 14px;
-    font-size:12px; font-weight:700; letter-spacing:2px; }
-  .badge.ok { color:#3ddc84; border-color:#3ddc84; }
-  .tabs { display:flex; background:#000; border:1px solid var(--line); border-radius:18px; padding:6px; margin-bottom:18px; }
-  .tabs button { flex:1; padding:14px; border:0; border-radius:14px; background:transparent; color:var(--muted); font-weight:700; font-size:15px; }
-  .tabs button.on { background:#e11d48; color:#fff; }
-  .row { display:flex; gap:10px; margin-bottom:16px; }
-  input, select { background:#000; border:1px solid var(--line); color:#fff; border-radius:16px; padding:16px; font-size:17px; }
-  select { width:42%; } input { flex:1; min-width:0; }
-  .go { width:100%; padding:18px; border:0; border-radius:18px; color:#fff; font-weight:800; letter-spacing:2px; font-size:16px;
-    background: linear-gradient(90deg,#c0123f,#ff2a55); }
+  :root { --a:#ff1f3d; --line:#33151b; --muted:#9a9aa3; }
+  * { box-sizing:border-box; }
+  body { margin:0; min-height:100vh; background-color:#07070a; color:#fff; font-family:-apple-system,system-ui,sans-serif; padding:28px 14px;
+    background-image:linear-gradient(#ffffff08 1px,transparent 1px),linear-gradient(90deg,#ffffff08 1px,transparent 1px); background-size:36px 36px; }
+  .lights { position:fixed; top:4px; left:0; right:0; display:flex; justify-content:space-around; border-top:1px solid #444; pointer-events:none; }
+  .lights i { width:9px; height:14px; border-radius:50%; background:var(--a); box-shadow:0 0 10px var(--a); animation:blink 1.6s infinite alternate; }
+  .lights i:nth-child(even) { background:#fff; box-shadow:0 0 10px #fff; animation-delay:.8s; }
+  @keyframes blink { to { opacity:.35; } }
+  .snow { position:fixed; inset:-100% 0 0; pointer-events:none; opacity:.5; animation:fall 14s linear infinite;
+    background-image:radial-gradient(2px 2px at 20% 30%,#fff 99%,transparent),radial-gradient(2px 2px at 70% 60%,#fff 99%,transparent),radial-gradient(1.5px 1.5px at 45% 85%,#fff 99%,transparent); background-size:180px 220px; }
+  @keyframes fall { to { transform:translateY(50%); } }
+  @media (prefers-reduced-motion:reduce) { .snow,.lights i { animation:none; } }
+  .wrap { position:relative; max-width:430px; margin:0 auto; }
+  .top, .card { background:#111015ee; border:1px solid var(--a); border-radius:22px; box-shadow:0 0 24px #ff1f3d40; }
+  .top { display:flex; align-items:center; gap:10px; padding:10px 14px; margin-bottom:16px; font-weight:800; }
+  .logo { border-radius:50%; border:3px solid var(--a); background:#26090f center/cover; display:flex; align-items:center; justify-content:center; font-weight:900; overflow:hidden; position:relative; flex:none; }
+  .logo img { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; }
+  .top .logo { width:44px; height:44px; }
+  .card { padding:24px 20px; }
+  .card > .logo { width:120px; height:120px; margin:0 auto 14px; font-size:48px; box-shadow:0 0 28px var(--a); }
+  h1 { margin:0; text-align:center; font-size:30px; } h1 span, .top span { color:var(--a); }
+  .sub { text-align:center; color:var(--muted); letter-spacing:4px; font-size:12px; margin:10px 0; }
+  .badge { width:max-content; margin:0 auto 18px; border:1px solid var(--a); color:var(--a); border-radius:20px; padding:6px 14px; font-size:12px; font-weight:700; }
+  .badge.ok { color:#19e68c; border-color:#19e68c; }
+  .tabs { display:flex; background:#000; border:1px solid var(--line); border-radius:16px; padding:5px; margin-bottom:16px; }
+  .tabs button { flex:1; padding:13px; border:0; border-radius:12px; background:none; color:var(--muted); font-weight:700; }
+  .tabs button.on { background:var(--a); color:#fff; }
+  .row { display:flex; gap:10px; margin-bottom:14px; }
+  input, select { background:#000; border:1px solid var(--line); color:#fff; border-radius:14px; padding:15px; font-size:16px; min-width:0; }
+  select { width:42%; } input { flex:1; }
+  .go { width:100%; padding:17px; border:0; border-radius:16px; background:linear-gradient(90deg,#b80f28,var(--a)); color:#fff; font-weight:800; font-size:15px; text-align:center; }
   .go:disabled { opacity:.5; }
-  .out { margin-top:22px; background:#000; border:1px solid var(--line); border-radius:20px; padding:20px; text-align:center; display:none; }
-  .out small { color:var(--muted); letter-spacing:1px; }
-  .code { font-size:34px; font-weight:900; letter-spacing:6px; color:var(--red); margin:12px 0; word-break:break-all; }
-  .hint { color:var(--muted); font-size:14px; line-height:1.5; }
+  .out { display:none; margin-top:18px; background:#000; border:1px solid var(--line); border-radius:18px; padding:18px; text-align:center; }
+  .out small, .hint { color:var(--muted); font-size:14px; line-height:1.5; }
+  .code { font-size:34px; font-weight:900; letter-spacing:4px; color:var(--a); margin:12px 0; word-break:break-all; }
   .err { color:#ff6b6b; }
-  img { max-width:100%; border-radius:12px; background:#fff; }
-  textarea { width:100%; height:90px; background:#120b0e; color:#ddd; border:1px solid var(--line); border-radius:12px; padding:10px; font-size:12px; }
-  .copy { margin-top:8px; padding:10px 16px; border:1px solid var(--red); background:transparent; color:var(--red); border-radius:12px; font-weight:700; }
+  img { max-width:100%; }
+  textarea { width:100%; height:90px; background:#111; color:#ddd; border:1px solid var(--line); border-radius:12px; padding:10px; font-size:12px; }
+  .copy { margin-top:8px; padding:10px 16px; border:1px solid var(--a); background:none; color:var(--a); border-radius:12px; font-weight:700; }
   #qrpane { display:none; }
   a.wa { display:block; text-decoration:none; }
 </style>
 </head>
 <body>
+<div class="snow"></div>
+<div class="lights"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+<div class="wrap">
+<div class="top"><div class="logo">R<img src="logo.png" alt="" onerror="this.remove()"></div><div>RUBEN <span>BOT</span></div></div>
 <div class="card">
-  <div class="head"><h1>B2K <span>BOT</span></h1><div class="badge" id="badge">EN ATTENTE</div></div>
+  <div class="logo">R<img src="logo.png" alt="" onerror="this.remove()"></div>
+  <h1>RUBEN <span>BOT</span></h1>
+  <div class="sub">CONNEXION WHATSAPP</div>
+  <div class="badge" id="badge">EN ATTENTE</div>
 
   <div class="tabs">
     <button id="tabCode" class="on">Pairing Code</button>
@@ -59,7 +76,7 @@
         <option value="55">+55 Brésil</option>
         <option value="">Autre (numéro complet)</option>
       </select>
-      <input id="num" type="tel" inputmode="numeric" placeholder="41719673">
+      <input id="num" type="tel" inputmode="numeric" placeholder="Votre numéro">
     </div>
   <div id="codepane">
     <button class="go" id="goCode">OBTENIR LE CODE</button>
@@ -70,7 +87,10 @@
   <div class="out" id="out"></div>
 </div>
 
+</div>
 <script>
+// Numéro WhatsApp pour le paiement
+const ADMIN_WA = "50943528461";
 const $ = (id) => document.getElementById(id);
 let timer = null, currentId = null;
 
@@ -100,10 +120,10 @@ async function poll() {
   const s = await r.json();
   if (s.status === "waiting_approval") {
     setBadge("EN ATTENTE");
-    const msg = encodeURIComponent("Bonjour, je veux payer l'abonnement B2K BOT (500 HTG). Mon numéro : +" + window._number);
+    const msg = encodeURIComponent("Bonjour, je veux payer l'abonnement RUBEN BOT (500 HTG). Mon numéro : +" + window._number);
     show('<div class="err"><b>🔒 Accès bloqué : vous n\'êtes pas encore abonné (VIP).</b></div>' +
-      '<p class="hint">Payez <b>500 HTG</b> pour un accès illimité au bot.<br>Contactez l\'administrateur au <b>+509 43 52 84 61</b>.</p>' +
-      '<a class="go wa" target="_blank" rel="noopener" href="https://wa.me/50943528461?text=' + msg + '">CONTACTER L’ADMINISTRATEUR</a>' +
+      '<p class="hint">Payez <b>500 HTG</b> pour un accès illimité au bot.<br>Contactez l\'administrateur au <b>+' + ADMIN_WA + '</b>.</p>' +
+      '<a class="go wa" target="_blank" rel="noopener" href="https://wa.me/' + ADMIN_WA + '?text=' + msg + '">CONTACTER L’ADMINISTRATEUR</a>' +
       '<p class="hint">Déjà payé ? Votre demande est en cours de validation. Gardez cette page ouverte ou réessayez plus tard.</p>');
   } else if (s.status === "code") {
     const raw = s.code.replace(/-/g, "");
