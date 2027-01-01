@@ -1,0 +1,42 @@
+# Essai 1798838903496705921
+{
+ "name": "Test B2K Agent",
+ "on": {
+  "push": {
+   "branches": [
+    "b2k-agent"
+   ],
+   "paths": [
+    ".github/workflows/b2k-agent.yml"
+   ]
+  }
+ },
+ "permissions": {
+  "contents": "read"
+ },
+ "jobs": {
+  "test": {
+   "runs-on": "ubuntu-latest",
+   "timeout-minutes": 5,
+   "steps": [
+    {
+     "uses": "actions/checkout@v4",
+     "with": {
+      "persist-credentials": false
+     }
+    },
+    {
+     "uses": "actions/setup-python@v5",
+     "with": {
+      "python-version": "3.12"
+     }
+    },
+    {
+     "name": "Test",
+     "shell": "bash",
+     "run": "node -e \"JSON.parse(require('fs').readFileSync('package.json','utf8')); console.log('JSON valide')\" && npm view @whiskeysockets/baileys version && npm install --dry-run 2>&1 | tail -5"
+    }
+   ]
+  }
+ }
+}
